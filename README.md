@@ -88,3 +88,8 @@ Tested on **macOS 27.2.1 (Build 26B131, Apple Silicon `arm64`)** with **MacOSX27
 - Orbital uses public AppKit window collection behaviours (`canJoinAllSpaces`, `fullScreenAuxiliary`); macOS restricts overlays over protected system UI, the lock screen, and certain exclusive fullscreen surfaces.
 - **Launch at Login** uses `SMAppService.mainApp` and may require user approval in **System Settings → General → Login Items** and a consistent app location/signature (for example, copying `Orbital.app` to `/Applications`).
 - Interactive GUI checks that require live human/hardware interaction (multi-monitor hot-plug, mixed-DPI dragging, fullscreen Space switching across third-party apps, VoiceOver audio traversal, and real `NSOpenPanel` visual review) should be verified interactively on your desktop setup.
+
+## Screenshots
+<img width="1080" height="997" alt="image" src="https://github.com/user-attachments/assets/01bd673f-bced-4a62-8e50-d23e2984d7a3" />
+
+<img width="647" height="645" alt="image" src="https://github.com/user-attachments/assets/7e8b4e0d-b455-4f72-a245-4e2b71f8b6b8" />
