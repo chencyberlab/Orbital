@@ -6,12 +6,15 @@ Orbital runs quietly in the menu bar (with no Dock icon or Command-Tab entry). P
 
 ## Features
 
-- **Menu bar utility (`LSUIElement`)**: Stays out of the Dock and Command-Tab switcher, even while Settings are open.
+- **Menu bar utility (`LSUIElement`)**: Stays out of the Dock and Command-Tab switcher, even while Settings are open. Only one copy runs per settings folder: launching Orbital again (even a different copy of the app) opens the running copy's launcher instead of starting a second instance.
 - **Global keyboard shortcut**: Defaults to `⌃⌥Space` (Control + Option + Space), registered via Carbon `RegisterEventHotKey` without requiring Accessibility or Input Monitoring permissions.
 - **Concentric rings & pure layout engine**: Add, rename, reorder, and customize rings from inner to outer. Automatically computes non-overlapping circular geometry (accounting for hover scaling, inter-ring spacing, centre controls, and usable display bounds) with bounded auto-fitting and explicit warnings if a layout cannot fit.
 - **Virtual folders**: Organize apps into nested virtual Orbital pages with their own rings, custom symbols or images, animated forward/back transitions, cycle prevention, and non-empty deletion confirmations. Deleting items or folders in Orbital never removes real applications from your Mac.
+- **Keyboard first**: Type to search the current page (best match selected, others dimmed), arrow keys to move spatially, Tab to cycle, Return to open, Delete to go back, Esc to clear or close.
+- **Easy targeting**: With *Select the nearest icon* (on by default) any point on the ring highlights the closest icon, so there are no dead zones between icons. Right-click an icon for Open, Show in Finder, Hide, Quit, or Edit in Settings. Inside folders a pill on the disc shows where you are.
+- **Customisable look**: Accent colour, Glass / Tinted / Solid background, Bloom or Zoom opening animation, optional ring guides and running-app dots, and Compact / Balanced / Spacious presets, all with a live preview.
 - **Smooth native animations**: GPU-composited Core Animation entrance, exit, hover, press, and folder transitions backed by an explicit presentation state machine with transition-token cancellation for rapid shortcut toggles. Respects macOS **Reduce Motion** and **Reduce Transparency** as well as in-app motion settings.
-- **Native Settings & live preview**: Configure General behaviour, interactive Shortcut recording, Rings & Folders (tree sidebar, searchable application picker, `NSOpenPanel` browse, drag-and-drop, missing-app repair, and a non-launching live radial preview), Appearance, JSON Backup (export/import/reset/corrupt-file recovery), and optional user-initiated Launch at Login (`SMAppService.mainApp`).
+- **Native Settings & live preview**: Configure General behaviour, interactive Shortcut recording, Rings & Folders (tree sidebar, multi-select application picker, `NSOpenPanel` browse, drag-and-drop, missing-app repair, and a non-launching live radial preview), Appearance, JSON Backup (export/import with embedded custom folder icons, reset, corrupt-file recovery), and optional user-initiated Launch at Login (`SMAppService.mainApp`). Every Settings edit supports Undo / Redo (including Reset and Import) until the Settings window closes.
 - **Local-only & dependency-free**: Zero third-party dependencies, zero telemetry, zero network calls, zero background polling, and versioned atomic JSON configuration.
 
 ## Prerequisites
@@ -37,6 +40,7 @@ All commands are run via the repository-root `build.sh` (can be invoked from any
 ### Build Notes & Isolation
 
 - `./build.sh run` defaults to the **debug** build and passes `--config-dir "$REPO/.build/runtime"` (and `ORBITAL_CONFIG_DIR`) explicitly so development runs never touch user configuration in `~/Library/Application Support/Orbital/`. It also checks for an already-running `Orbital` process to avoid colliding with an installed instance.
+- Single-instance protection is per configuration folder (an advisory lock on `.orbital.lock`, released automatically on exit), so a `./build.sh run` dev copy using `.build/runtime/` never shares a config with your installed copy.
 - `./build.sh clean` removes only `.build/` and `dist/` (which includes repo-local dev configuration under `.build/runtime/`). It preserves source files, intentional resources, and normal user configuration under `~/Library/Application Support/Orbital/`.
 - All project-controlled intermediates, temporary files, logs, Swift/Clang module caches, test binaries, and staged bundles are written inside `.build/` and `dist/`. Symlinked output paths escaping the repository are rejected. Standard macOS toolchain/signing/security services (`xcrun`, `codesign`, system frameworks) may still perform OS-managed reads/writes outside the repository.
 - Local builds use ad-hoc signing (`-`) by default; set `ORBITAL_CODESIGN_IDENTITY` to use a specific Apple signing identity.
@@ -51,23 +55,26 @@ All commands are run via the repository-root `build.sh` (can be invoked from any
 | Automated tests (`./build.sh test`) | `<repo>/.build/tests/runtime/config.json` |
 | Explicit override | Pass `--config-dir <path>` or set `ORBITAL_CONFIG_DIR=<path>` |
 
-If `config.json` is malformed or fails schema validation, Orbital preserves the original file as `config.corrupted-<timestamp>.json` inside the active configuration directory and loads starter defaults.
+If `config.json` contains individually invalid values (for example an out-of-range slider value, an empty name, or an unusable shortcut), Orbital repairs just those values, keeps the original as `config.before-repair-<timestamp>.json`, and lists what it changed. If the file is unreadable, structurally invalid, or was written by a newer Orbital version, Orbital preserves it as `config.corrupted-<timestamp>.json` inside the active configuration directory and loads starter defaults.
+
+Exported backups embed any custom folder icons they reference, so importing on another Mac restores them.
 
 ## Usage
 
 1. Build the release app with `./build.sh` (or test locally with `./build.sh run`).
 2. Look for the monochrome Orbital ring icon in the macOS menu bar.
 3. Press **`⌃⌥Space`** (or click **Open Orbital** in the menu bar) to open the radial launcher around your cursor.
-4. Click an application icon to launch/activate it, or click a folder icon to transition into that folder's rings.
-5. Dismiss with **`Esc`**, pressing the shortcut again, clicking outside the circular disc, or clicking the centre close button. Inside a folder, click the centre back button (or press Backspace) to step up one level.
-6. Choose **Manage Rings & Folders…** or **Settings…** from the menu bar to customize rings, nested folders, appearance, shortcut, backups, or opt-in Launch at Login.
+4. Click an application icon to launch/activate it, or click a folder icon to transition into that folder's rings. Or just start typing an app's name and press **Return**.
+5. Use **arrow keys** / **Tab** to move the selection, **Return** or **Space** to open it, and right-click an icon for more actions.
+6. Dismiss with **`Esc`** (the first press clears a search), pressing the shortcut again, or clicking outside the circular disc. Inside a folder, click the centre back button (or press Delete) to step up one level.
+7. Choose **Manage Rings & Folders…** or **Settings…** from the menu bar to customize rings, nested folders, appearance, shortcut, backups, or opt-in Launch at Login.
 
 ## Verification & Measured Baseline
 
 Tested on **macOS 27.2.1 (Build 26B131, Apple Silicon `arm64`)** with **MacOSX27.2.sdk** and **Apple Swift 6.4.2**:
 
-- **Automated tests (`./build.sh test`)**: 32/32 passed covering ring geometry & non-overlap invariants, screen clamping (including negative multi-display coordinates), folder navigation & cycle prevention, schema validation & corrupt-file recovery, custom icon normalization, presentation state-machine rapid-toggle cancellation, Carbon hotkey registration/suspension/teardown, app discovery/resolution/mismatch safety, bounded `IconCache`, circular hit-testing, and `OrbitalAppModel` persistence.
-- **Bundle validation**: Confirmed `arm64`-only Mach-O, `MACOS` platform `minos 27.0`, `LSMinimumSystemVersion = 27.0`, `LSUIElement = true`, valid `plutil` plist, and strict `codesign --verify --deep --strict`.
+- **Automated tests (`./build.sh test`)**: 64/64 passed covering ring geometry & non-overlap invariants, screen clamping (including negative multi-display coordinates), folder navigation & cycle prevention, schema validation, per-value config repair & corrupt-file recovery, custom icon normalization, cleanup & backup round-trips, presentation state-machine rapid-toggle cancellation, Carbon hotkey registration/suspension/teardown/conflict rollback, shortcut safety rules, app discovery/resolution/mismatch safety (including fast missing-app resolution), bounded `IconCache`, circular hit-testing and hover resolution, centred folder-transition geometry, main-menu key equivalents, coalesced Settings saves, keyboard navigation & type-to-search ranking, magnetic targeting, Bloom entrance, context menus, lenient decoding of new style options, layout presets, Settings undo/redo, cached app discovery, keyboard-layout-aware shortcut labels, live drag-reorder previews matching what is saved, single-instance locking, and `OrbitalAppModel` persistence.
+- **Bundle validation**: Confirmed `arm64`-only Mach-O, hardened-runtime signature, `MACOS` platform `minos 27.0`, `LSMinimumSystemVersion = 27.0`, `LSUIElement = true`, valid `plutil` plist, and strict `codesign --verify --deep --strict`.
 - **Bundle size (`dist/Orbital.app`, release)**: **3.8 MB** (`Orbital` binary: 2.5 MB).
 - **Warmed layout + radial view render latency (50 open/render/close cycles)**: **avg 0.49 ms, max 0.68 ms**.
 - **Idle resource usage (live release binary, 3s settle + 2s sample via `proc_pid_rusage` / `proc_pidinfo`)**:

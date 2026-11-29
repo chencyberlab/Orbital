@@ -184,6 +184,22 @@ public struct OrbitalPage: Identifiable, Codable, Equatable, Hashable, Sendable 
     public var isEmpty: Bool {
         directItemCount == 0
     }
+
+    /// Custom folder icon filenames referenced by this page and every nested folder.
+    public var referencedCustomIconFilenames: Set<String> {
+        var result = Set<String>()
+        if let customIconFilename {
+            result.insert(customIconFilename)
+        }
+        for ring in rings {
+            for item in ring.items {
+                if case .folder(let child) = item.kind {
+                    result.formUnion(child.referencedCustomIconFilenames)
+                }
+            }
+        }
+        return result
+    }
 }
 
 public struct OrbitalConfiguration: Codable, Equatable, Hashable, Sendable {

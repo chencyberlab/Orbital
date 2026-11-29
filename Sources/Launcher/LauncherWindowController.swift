@@ -56,6 +56,9 @@ public final class LauncherWindowController: NSObject, NSWindowDelegate {
         panel.onBackPressed = { [weak self] in
             self?.onBackRequested?()
         }
+        panel.onKeyDown = { [weak self] event in
+            self?.radialView.handleKeyDown(event) ?? false
+        }
         radialView.onClickOutsideDisc = { [weak self] in
             self?.onDismissRequested?(.clickedOutside)
         }
@@ -70,7 +73,9 @@ public final class LauncherWindowController: NSObject, NSWindowDelegate {
     /// Resolves the display currently containing the mouse cursor (supports multi-display, mixed Retina, negative coordinates).
     public func targetScreenForCurrentCursor() -> (screen: NSScreen, cursorLocation: CGPoint)? {
         let mouse = NSEvent.mouseLocation
-        if let containing = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) {
+        // NSMouseInRect (unflipped) includes the top edge, where CGRect.contains would miss a cursor on the
+        // topmost pixel row and fall back to the main display.
+        if let containing = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) {
             return (containing, mouse)
         }
         if let fallback = NSScreen.main ?? NSScreen.screens.first {
@@ -119,20 +124,30 @@ public final class LauncherWindowController: NSObject, NSWindowDelegate {
         )
         CATransaction.flush()
 
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         panel.makeKeyAndOrderFront(nil)
         installVisibilityMonitors()
     }
 
     /// Updates panel geometry during a folder transition while keeping the launcher center anchored as closely as possible.
+    ///
+    /// The panel only ever grows while visible: the outgoing page is still animating at its old size, so shrinking
+    /// the window up front would clip it. A larger-than-needed transparent window is harmless because the radial
+    /// view centers the disc inside it and routes clicks outside the disc to dismissal. `presentPanel` sizes the
+    /// window to fit again on the next open.
     public func updatePanelGeometryForFolderTransition(
         layout: PageLayoutResult,
         positionMode: OpeningPosition
     ) {
+        let currentSize = radialView.frame.size
+        let discAreaSize = CGSize(
+            width: max(currentSize.width, layout.panelSize.width),
+            height: max(currentSize.height, layout.panelSize.height)
+        )
         let usableFrame = currentVisibleFrameForPanel()
         let desiredAnchor = CGPoint(x: panel.frame.midX, y: panel.frame.midY)
         let discOrigin = RingLayoutEngine.clampedPanelOrigin(
-            panelSize: layout.panelSize,
+            panelSize: discAreaSize,
             anchorPoint: desiredAnchor,
             usableScreenFrame: usableFrame,
             positionMode: positionMode == .displayCenter ? .displayCenter : .cursor
@@ -140,8 +155,8 @@ public final class LauncherWindowController: NSObject, NSWindowDelegate {
         let windowFrame = CGRect(
             x: discOrigin.x - shadowPadding,
             y: discOrigin.y - shadowPadding,
-            width: layout.panelSize.width + shadowPadding * 2,
-            height: layout.panelSize.height + shadowPadding * 2
+            width: discAreaSize.width + shadowPadding * 2,
+            height: discAreaSize.height + shadowPadding * 2
         )
         activeAnchorPoint = CGPoint(x: windowFrame.midX, y: windowFrame.midY)
         panel.setFrame(windowFrame, display: true)
@@ -149,8 +164,8 @@ public final class LauncherWindowController: NSObject, NSWindowDelegate {
         radialView.frame = CGRect(
             x: shadowPadding,
             y: shadowPadding,
-            width: layout.panelSize.width,
-            height: layout.panelSize.height
+            width: discAreaSize.width,
+            height: discAreaSize.height
         )
     }
 
@@ -179,6 +194,14 @@ public final class LauncherWindowController: NSObject, NSWindowDelegate {
 
     public func clearSavedPreviousAppForLaunch() {
         previouslyActiveApp = nil
+    }
+
+    /// Forgets the app to re-activate on dismiss if it is one of `processIdentifiers`
+    /// (e.g. the user just hid or quit it from the context menu).
+    public func clearSavedPreviousApp(ifProcessIdentifierIn processIdentifiers: Set<pid_t>) {
+        if let pid = previouslyActiveApp?.processIdentifier, processIdentifiers.contains(pid) {
+            previouslyActiveApp = nil
+        }
     }
 
     public func teardown() {

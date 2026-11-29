@@ -58,8 +58,37 @@ public struct HotkeyConfiguration: Codable, Equatable, Hashable, Sendable {
     }
 
     public var isValid: Bool {
-        !modifiers.isEmpty && keyCode <= 127 && !Self.modifierOnlyKeyCodes.contains(keyCode)
+        validationFailureReason == nil
     }
+
+    /// Human-readable reason this shortcut cannot be used as a global hotkey, or `nil` when it is valid.
+    public var validationFailureReason: String? {
+        if keyCode > 127 || Self.modifierOnlyKeyCodes.contains(keyCode) {
+            return "Choose a non-modifier key"
+        }
+        if modifiers.isEmpty {
+            return "Include at least one modifier key (⌃, ⌥, ⇧, or ⌘)"
+        }
+        // ⇧ alone only produces the shifted character, so a ⇧+letter/digit/space hotkey would swallow
+        // that character system-wide (e.g. every capital "A"). Allow ⇧ alone only for function keys.
+        let hasNonShiftModifier = modifiers.contains { $0 != .shift }
+        if !hasNonShiftModifier && !Self.functionKeyCodes.contains(keyCode) {
+            return "⇧ alone would block typing that character everywhere — add ⌃, ⌥, or ⌘"
+        }
+        return nil
+    }
+
+    /// True when the shortcut uses only ⌥ (optionally with ⇧) on a key that types a character, which can
+    /// prevent typing special characters such as ø, ©, or é in other apps.
+    public var mayBlockOptionCharacters: Bool {
+        let hasCommandOrControl = modifiers.contains(.command) || modifiers.contains(.control)
+        return modifiers.contains(.option) && !hasCommandOrControl && !Self.functionKeyCodes.contains(keyCode)
+    }
+
+    public static let functionKeyCodes: Set<UInt32> = [
+        kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6, kVK_F7, kVK_F8, kVK_F9, kVK_F10,
+        kVK_F11, kVK_F12, kVK_F13, kVK_F14, kVK_F15, kVK_F16, kVK_F17, kVK_F18, kVK_F19, kVK_F20
+    ].reduce(into: Set<UInt32>()) { $0.insert(UInt32($1)) }
 
     public var displayString: String {
         let modString = Self.normalizedModifiers(modifiers).map(\.symbol).joined()
@@ -79,7 +108,19 @@ public struct HotkeyConfiguration: Codable, Equatable, Hashable, Sendable {
         UInt32(kVK_Function)
     ]
 
+    /// Display name for a key code. Character keys follow the active keyboard layout (so AZERTY / Dvorak users
+    /// see the letter printed on their key), falling back to US ANSI names off the main thread or on failure.
     public static func keyDisplayName(for keyCode: UInt32) -> String {
+        if let special = specialKeyName(for: keyCode) {
+            return special
+        }
+        if let localized = layoutCharacter(for: keyCode) {
+            return localized
+        }
+        return ansiKeyName(for: keyCode) ?? "Key(\(keyCode))"
+    }
+
+    static func specialKeyName(for keyCode: UInt32) -> String? {
         switch Int(keyCode) {
         case kVK_Space: return "Space"
         case kVK_Return: return "↩"
@@ -107,6 +148,20 @@ public struct HotkeyConfiguration: Codable, Equatable, Hashable, Sendable {
         case kVK_F10: return "F10"
         case kVK_F11: return "F11"
         case kVK_F12: return "F12"
+        case kVK_F13: return "F13"
+        case kVK_F14: return "F14"
+        case kVK_F15: return "F15"
+        case kVK_F16: return "F16"
+        case kVK_F17: return "F17"
+        case kVK_F18: return "F18"
+        case kVK_F19: return "F19"
+        case kVK_F20: return "F20"
+        default: return nil
+        }
+    }
+
+    static func ansiKeyName(for keyCode: UInt32) -> String? {
+        switch Int(keyCode) {
         case kVK_ANSI_A: return "A"
         case kVK_ANSI_B: return "B"
         case kVK_ANSI_C: return "C"
@@ -154,7 +209,44 @@ public struct HotkeyConfiguration: Codable, Equatable, Hashable, Sendable {
         case kVK_ANSI_Period: return "."
         case kVK_ANSI_Slash: return "/"
         case kVK_ANSI_Grave: return "`"
-        default: return "Key(\(keyCode))"
+        default: return nil
         }
+    }
+
+    /// The character the current keyboard layout prints for `keyCode`, uppercased (e.g. "A", "Ö", "-").
+    /// Text Input Sources APIs must run on the main thread, so other threads use the ANSI fallback.
+    static func layoutCharacter(for keyCode: UInt32) -> String? {
+        guard Thread.isMainThread,
+              let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+              let rawLayoutData = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else {
+            return nil
+        }
+        let layoutData = Unmanaged<CFData>.fromOpaque(rawLayoutData).takeUnretainedValue()
+        guard let bytes = CFDataGetBytePtr(layoutData) else { return nil }
+
+        var deadKeyState: UInt32 = 0
+        var length = 0
+        var characters = [UniChar](repeating: 0, count: 4)
+        let status = bytes.withMemoryRebound(to: UCKeyboardLayout.self, capacity: 1) { layout in
+            UCKeyTranslate(
+                layout,
+                UInt16(keyCode),
+                UInt16(kUCKeyActionDisplay),
+                0,
+                UInt32(LMGetKbdType()),
+                OptionBits(kUCKeyTranslateNoDeadKeysMask),
+                &deadKeyState,
+                characters.count,
+                &length,
+                &characters
+            )
+        }
+        guard status == noErr, length > 0 else { return nil }
+        let text = String(utf16CodeUnits: characters, count: length)
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              text.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else {
+            return nil
+        }
+        return text.uppercased()
     }
 }

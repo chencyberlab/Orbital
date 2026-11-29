@@ -61,9 +61,8 @@ public final class HotkeyManager {
     /// Registers a new hotkey. If registration fails, retains/restores the previous working hotkey.
     @discardableResult
     public func register(_ hotkey: HotkeyConfiguration) -> Result<HotkeyConfiguration, HotkeyRegistrationError> {
-        guard hotkey.isValid else {
-            let err = HotkeyRegistrationError.invalidCombination("Shortcut must include at least one modifier key and a non-modifier key.")
-            return .failure(err)
+        if let reason = hotkey.validationFailureReason {
+            return .failure(HotkeyRegistrationError.invalidCombination("\(reason)."))
         }
 
         if isSuspended {

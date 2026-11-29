@@ -20,7 +20,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         let win = ensureWindow()
         // Keep accessory policy (never switch to .regular, so no Dock icon appears).
         NSApp.setActivationPolicy(.accessory)
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         win.makeKeyAndOrderFront(nil)
     }
 
@@ -52,5 +52,12 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
     public func windowWillClose(_ notification: Notification) {
         // Ensure hotkey recording is never left suspended if the window closes unexpectedly.
         model.resumeHotkeyAfterRecording()
+        // Persist pending slider edits, delete orphaned custom icons, and end the undo session.
+        model.finalizeEditingSession()
+    }
+
+    /// Settings edits and the window's text fields share the model's undo history (Edit ▸ Undo / Redo).
+    public func windowWillReturnUndoManager(_ window: NSWindow) -> UndoManager? {
+        model.undoManager
     }
 }

@@ -5,6 +5,8 @@ import AppKit
 public final class LauncherPanel: NSPanel {
     public var onEscapePressed: (() -> Void)?
     public var onBackPressed: (() -> Void)?
+    /// Offered every key press first (navigation, type-to-search); return `true` when handled.
+    public var onKeyDown: ((NSEvent) -> Bool)?
 
     public init(contentRect: NSRect) {
         super.init(
@@ -36,14 +38,23 @@ public final class LauncherPanel: NSPanel {
         onEscapePressed?()
     }
 
+    /// ⌘W (Window ▸ Close) dismisses the launcher instead of beeping on this borderless panel.
+    public override func performClose(_ sender: Any?) {
+        onEscapePressed?()
+    }
+
     public override func keyDown(with event: NSEvent) {
+        if onKeyDown?(event) == true {
+            return
+        }
         switch event.keyCode {
         case 53: // Escape
             onEscapePressed?()
         case 51: // Backspace / Delete -> step back if inside a folder
             onBackPressed?()
         default:
-            super.keyDown(with: event)
+            // Unhandled keys are ignored quietly rather than beeping.
+            break
         }
     }
 }

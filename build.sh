@@ -328,7 +328,8 @@ build_app() {
 
     local sign_identity="${ORBITAL_CODESIGN_IDENTITY:--}"
     info "Signing ${APP_NAME}.app (identity: ${sign_identity})..."
-    HOME="$BUILD/home" codesign --force --deep --sign "$sign_identity" "$staging_app"
+    # Hardened runtime is required for notarization and harmless for local ad-hoc builds.
+    HOME="$BUILD/home" codesign --force --deep --options runtime --sign "$sign_identity" "$staging_app"
 
     info "Validating bundle, architecture, deployment target, and signature..."
     validate_bundle "$staging_app"

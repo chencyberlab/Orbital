@@ -9,12 +9,32 @@ public final class LauncherRadialView: NSView {
     public var onCenterControlActivated: (() -> Void)?
     public var onClickOutsideDisc: (() -> Void)?
     public var onRequestEditSettings: (() -> Void)?
+    /// Supplies the right-click menu for an item (nil = no menu).
+    public var contextMenuProvider: ((OrbitalItem) -> NSMenu?)?
 
     private var currentLayout: PageLayoutResult?
     private var currentAppearance: AppearanceConfiguration = .default
     private var showTooltips: Bool = true
     private var isAtRoot: Bool = true
     private var currentFolderTitle: String?
+    /// "Root › Folder › Subfolder" style path shown in the title pill inside folders.
+    private var breadcrumbTitle: String?
+    /// When on, any point on the disc annulus targets the nearest item (no dead zones between icons).
+    private var magneticSelection = true
+
+    /// How the current target was chosen; keyboard targets get a visible focus ring.
+    private enum TargetSource {
+        case pointer
+        case keyboard
+    }
+
+    /// The single item that Return / click-on-background would activate (hovered or keyboard-focused).
+    private weak var targetItemView: LauncherItemView?
+    private var targetSource: TargetSource = .pointer
+    /// Type-to-search query for the current page.
+    private(set) var searchQuery = ""
+    /// Item pressed via a click on the disc background (magnetic selection), activated on mouse-up.
+    private weak var backgroundPressTarget: LauncherItemView?
 
     // Stable layered hierarchy inside the panel
     private let rootContainer = FlippedView()
@@ -31,6 +51,9 @@ public final class LauncherRadialView: NSView {
     private let tooltipView = PillLabelView()
     private let emptyStateStack = FlippedView()
     private let warningBanner = WarningPillView()
+    /// Folder path / search query pill straddling the top edge of the disc.
+    private let titlePill = PillLabelView()
+    private var hoverTrackingArea: NSTrackingArea?
 
     public override var isFlipped: Bool { true }
 
@@ -109,9 +132,15 @@ public final class LauncherRadialView: NSView {
         }
         rootContainer.addSubview(centerButton)
 
+        // Folder path / search pill (decorative; never intercepts clicks)
+        titlePill.isHidden = true
+        titlePill.ignoresHitTesting = true
+        rootContainer.addSubview(titlePill)
+
         // Hover tooltip pill
         tooltipView.isHidden = true
         tooltipView.alphaValue = 0
+        tooltipView.ignoresHitTesting = true
         rootContainer.addSubview(tooltipView)
     }
 
@@ -131,18 +160,22 @@ public final class LauncherRadialView: NSView {
 
         let reduceTransparency = AccessibilitySupport.systemReduceTransparency
         let effectiveDark = isEffectiveDarkAppearance()
+        let accent = appearance.accent.nsColor
+        let isSolid = reduceTransparency || appearance.backdropStyle == .solid
 
-        backdropView.isHidden = reduceTransparency
-        solidBackdropView.isHidden = !reduceTransparency
+        backdropView.isHidden = isSolid
+        // The solid view doubles as the accent wash over the glass for the Tinted style.
+        solidBackdropView.isHidden = !(isSolid || appearance.backdropStyle == .tinted)
 
-        if reduceTransparency {
-            solidBackdropView.layer?.backgroundColor = (effectiveDark
-                ? NSColor(white: 0.14, alpha: 1.0)
-                : NSColor(white: 0.96, alpha: 1.0)).cgColor
+        if isSolid {
+            solidBackdropView.layer?.backgroundColor = LauncherPalette.solidSurface(isDark: effectiveDark).cgColor
             backdropView.alphaValue = 1.0
         } else {
             backdropView.material = effectiveDark ? .hudWindow : .popover
             backdropView.alphaValue = CGFloat(appearance.opacity)
+            if appearance.backdropStyle == .tinted {
+                solidBackdropView.layer?.backgroundColor = LauncherPalette.tintOverlay(accent: accent, isDark: effectiveDark).cgColor
+            }
         }
 
         ringGuidesLayer.strokeColor = (effectiveDark
@@ -160,6 +193,7 @@ public final class LauncherRadialView: NSView {
             opacity: CGFloat(appearance.opacity)
         )
         tooltipView.applyStyle(isDark: effectiveDark, prominent: true)
+        titlePill.applyStyle(isDark: effectiveDark, prominent: false)
     }
 
     public func render(
@@ -169,12 +203,17 @@ public final class LauncherRadialView: NSView {
         showTooltips: Bool,
         isAtRoot: Bool,
         iconCache: IconCache,
-        applicationService: ApplicationService
+        applicationService: ApplicationService,
+        magneticSelection: Bool = true,
+        breadcrumbTitle: String? = nil
     ) {
         self.currentLayout = layout
         self.showTooltips = showTooltips
         self.isAtRoot = isAtRoot
         self.currentFolderTitle = isAtRoot ? nil : page.name
+        self.breadcrumbTitle = breadcrumbTitle
+        self.magneticSelection = magneticSelection
+        searchQuery = ""
 
         clearOutgoingContainers()
         applyThemeAndAccessibility(appearance: appearance)
@@ -190,9 +229,12 @@ public final class LauncherRadialView: NSView {
         activePageContainer.removeFromSuperview()
         activePageContainer = newContainer
         rootContainer.addSubview(activePageContainer, positioned: .below, relativeTo: emptyStateStack)
+        targetItemView = nil
+        backgroundPressTarget = nil
 
         updateOverlays(layout: layout, page: page, isAtRoot: isAtRoot)
         hideTooltip(animated: false)
+        refreshHoverFromCurrentMouseLocation()
     }
 
     // MARK: - Animations
@@ -214,9 +256,14 @@ public final class LauncherRadialView: NSView {
             rootLayer.transform = CATransform3DIdentity
         case .full:
             rootLayer.opacity = 0.0
-            rootLayer.transform = Self.centeredScaleTransform(scale: 0.85, size: rootContainer.bounds.size)
+            rootLayer.transform = Self.centeredScaleTransform(scale: entranceDiscScale, size: rootContainer.bounds.size)
         }
         CATransaction.commit()
+    }
+
+    /// With Bloom the icons carry the motion, so the disc itself only settles slightly.
+    private var entranceDiscScale: CGFloat {
+        currentAppearance.entranceStyle == .bloom ? 0.96 : 0.85
     }
 
     public func animateOpen(
@@ -240,6 +287,7 @@ public final class LauncherRadialView: NSView {
         rootLayer.removeAllAnimations()
         removeItemEntranceAnimations(in: activePageContainer)
         CATransaction.commit()
+        refreshHoverFromCurrentMouseLocation()
 
         switch motion {
         case .disabled:
@@ -270,10 +318,13 @@ public final class LauncherRadialView: NSView {
             return
 
         case .full:
-            let fromTransform = (startOpacity > 0.05 && startScale > 0.1)
+            let isReversingClose = startOpacity > 0.05 && startScale > 0.1
+            let fromTransform = isReversingClose
                 ? startTransform
-                : Self.centeredScaleTransform(scale: 0.85, size: size)
+                : Self.centeredScaleTransform(scale: entranceDiscScale, size: size)
             let timing = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0)
+            // Re-opening during an exit animation just reverses the disc; only a fresh open blooms.
+            let blooms = currentAppearance.entranceStyle == .bloom && !isReversingClose
 
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -297,10 +348,64 @@ public final class LauncherRadialView: NSView {
             rootLayer.transform = CATransform3DIdentity
             rootLayer.add(fade, forKey: "orbital.open.fade")
             rootLayer.add(scale, forKey: "orbital.open.scale")
+            if blooms {
+                addBloomAnimations(in: activePageContainer)
+            }
 
             CATransaction.commit()
         }
     }
+
+    /// Springs each icon outward from the disc centre to its slot, inner rings first and clockwise within a ring.
+    /// Runs inside the caller's CATransaction, so the open completion waits for the last icon to settle.
+    private func addBloomAnimations(in container: NSView) {
+        guard let layout = currentLayout else { return }
+        let itemViews = container.subviews.compactMap { $0 as? LauncherItemView }
+        guard !itemViews.isEmpty else { return }
+        let now = CACurrentMediaTime()
+        let ringIndexByItem: [UUID: Int] = Dictionary(
+            layout.rings.flatMap { ring in ring.items.map { ($0.itemID, ring.ringIndex) } },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        for (order, itemView) in itemViews.enumerated() {
+            guard let itemLayer = itemView.layer else { continue }
+            let ringIndex = ringIndexByItem[itemView.itemLayout.itemID] ?? 0
+            let delay = min(0.16, Double(ringIndex) * 0.045 + Double(order) * 0.008)
+            let beginTime = itemLayer.convertTime(now, from: nil) + delay
+
+            // Start partway back toward the centre, small, and transparent.
+            let center = itemView.itemLayout.center
+            let towardCenter = CGPoint(x: (layout.center.x - center.x) * 0.55, y: (layout.center.y - center.y) * 0.55)
+            var start = CATransform3DMakeTranslation(towardCenter.x, towardCenter.y, 0)
+            start = CATransform3DConcat(Self.centeredScaleTransform(scale: 0.35, size: itemView.bounds.size), start)
+
+            let spring = CASpringAnimation(keyPath: "transform")
+            spring.fromValue = NSValue(caTransform3D: start)
+            spring.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+            spring.mass = 1.0
+            spring.stiffness = 320
+            spring.damping = 24
+            spring.initialVelocity = 0
+            spring.duration = min(0.6, spring.settlingDuration)
+            spring.beginTime = beginTime
+            spring.fillMode = .backwards
+
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = Float(0.0)
+            fade.toValue = Float(1.0)
+            fade.duration = 0.16
+            fade.beginTime = beginTime
+            fade.fillMode = .backwards
+            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+
+            itemLayer.add(spring, forKey: Self.bloomTransformKey)
+            itemLayer.add(fade, forKey: Self.bloomOpacityKey)
+        }
+    }
+
+    private static let bloomTransformKey = "orbital.open.radiate"
+    private static let bloomOpacityKey = "orbital.open.radiate.fade"
 
     public func animateClose(
         motion: MotionStyle,
@@ -388,6 +493,8 @@ public final class LauncherRadialView: NSView {
         motion: MotionStyle,
         iconCache: IconCache,
         applicationService: ApplicationService,
+        magneticSelection: Bool = true,
+        breadcrumbTitle: String? = nil,
         duration: CFTimeInterval = 0.21,
         completion: @escaping @MainActor () -> Void
     ) {
@@ -395,6 +502,9 @@ public final class LauncherRadialView: NSView {
         self.showTooltips = showTooltips
         self.isAtRoot = isAtRoot
         self.currentFolderTitle = isAtRoot ? nil : page.name
+        self.breadcrumbTitle = breadcrumbTitle
+        self.magneticSelection = magneticSelection
+        searchQuery = ""
 
         hideTooltip(animated: false)
         applyThemeAndAccessibility(appearance: appearance)
@@ -403,6 +513,13 @@ public final class LauncherRadialView: NSView {
         let outgoing = activePageContainer
         outgoing.isInteractive = false
         outgoingPageContainers.append(outgoing)
+        // `layoutBackdrop` resized the root container to the incoming page; keep the outgoing page centered
+        // on the same disc center instead of leaving it pinned to the top-left corner at its old size.
+        let outgoingSize = outgoing.frame.size
+        outgoing.setFrameOrigin(CGPoint(
+            x: ((layout.panelSize.width - outgoingSize.width) * 0.5).rounded(),
+            y: ((layout.panelSize.height - outgoingSize.height) * 0.5).rounded()
+        ))
 
         let incoming = buildPageContainer(
             layout: layout,
@@ -413,8 +530,12 @@ public final class LauncherRadialView: NSView {
         )
         activePageContainer = incoming
         rootContainer.addSubview(incoming, positioned: .above, relativeTo: outgoing)
+        targetItemView?.setTargetState(.none)
+        targetItemView = nil
+        backgroundPressTarget = nil
 
         updateOverlays(layout: layout, page: page, isAtRoot: isAtRoot)
+        refreshHoverFromCurrentMouseLocation()
 
         switch motion {
         case .disabled:
@@ -511,6 +632,9 @@ public final class LauncherRadialView: NSView {
 
     /// Resets layer transform/opacity cleanly when hidden.
     public func prepareForHiddenState() {
+        targetItemView?.setTargetState(.none)
+        targetItemView = nil
+        backgroundPressTarget = nil
         hideTooltip(animated: false)
         clearOutgoingContainers()
         CATransaction.begin()
@@ -527,17 +651,16 @@ public final class LauncherRadialView: NSView {
         guard let layout = currentLayout else { return super.hitTest(point) }
         let local = convert(point, from: superview)
         guard bounds.contains(local) else { return nil }
+        // Layout geometry lives in root-container (page) coordinates.
+        let pagePoint = rootContainer.convert(local, from: self)
 
         // Allow clicking the warning banner if shown
-        if !warningBanner.isHidden {
-            let bannerPt = warningBanner.convert(local, from: self)
-            if warningBanner.bounds.contains(bannerPt) {
-                return warningBanner.hitTest(local)
-            }
+        if !warningBanner.isHidden, warningBanner.frame.contains(pagePoint) {
+            return warningBanner.hitTest(pagePoint)
         }
 
         // Check circular donut silhouette: transparent outer corners AND the open center hole at Root dismiss on click.
-        let dist = hypot(local.x - layout.center.x, local.y - layout.center.y)
+        let dist = hypot(pagePoint.x - layout.center.x, pagePoint.y - layout.center.y)
         if dist > layout.outerDiscRadius {
             return self
         }
@@ -550,15 +673,69 @@ public final class LauncherRadialView: NSView {
 
     public override func mouseDown(with event: NSEvent) {
         guard let layout = currentLayout else { return }
-        let local = convert(event.locationInWindow, from: nil)
-        let dist = hypot(local.x - layout.center.x, local.y - layout.center.y)
+        let pagePoint = rootContainer.convert(event.locationInWindow, from: nil)
+        let dist = hypot(pagePoint.x - layout.center.x, pagePoint.y - layout.center.y)
         if dist > layout.outerDiscRadius || (isAtRoot && dist < innerHoleRadius(for: layout)) {
             onClickOutsideDisc?()
+            return
+        }
+        // Magnetic selection: a click on the disc background presses the nearest (highlighted) item.
+        if magneticSelection, let target = itemView(atPagePoint: pagePoint) {
+            setTarget(target, source: .pointer)
+            backgroundPressTarget = target
+            target.setPressed(true)
         }
     }
 
+    public override func mouseDragged(with event: NSEvent) {
+        guard let pressed = backgroundPressTarget else { return }
+        let stillOnTarget = itemView(atPagePoint: rootContainer.convert(event.locationInWindow, from: nil)) === pressed
+        pressed.setPressed(stillOnTarget)
+    }
+
+    public override func mouseUp(with event: NSEvent) {
+        guard let pressed = backgroundPressTarget else { return }
+        backgroundPressTarget = nil
+        pressed.setPressed(false)
+        let releasedOnTarget = itemView(atPagePoint: rootContainer.convert(event.locationInWindow, from: nil)) === pressed
+        if releasedOnTarget {
+            onItemActivated?(pressed.itemLayout.item)
+        }
+    }
+
+    public override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        guard let layout = currentLayout else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        rootContainer.setFrameOrigin(centeredRootOrigin(for: layout.panelSize))
+        CATransaction.commit()
+    }
+
+    private func centeredRootOrigin(for pageSize: CGSize) -> CGPoint {
+        CGPoint(
+            x: ((bounds.width - pageSize.width) * 0.5).rounded(),
+            y: ((bounds.height - pageSize.height) * 0.5).rounded()
+        )
+    }
+
+    /// Right-click on an item shows its context menu; right-click outside the disc dismisses.
+    /// (Right-clicks on item views reach here through the responder chain.)
     public override func rightMouseDown(with event: NSEvent) {
-        onClickOutsideDisc?()
+        guard let layout = currentLayout else { return }
+        let pagePoint = rootContainer.convert(event.locationInWindow, from: nil)
+        let dist = hypot(pagePoint.x - layout.center.x, pagePoint.y - layout.center.y)
+        if dist > layout.outerDiscRadius || (isAtRoot && dist < innerHoleRadius(for: layout)) {
+            onClickOutsideDisc?()
+            return
+        }
+        guard let target = itemView(atPagePoint: pagePoint),
+              let menu = contextMenuProvider?(target.itemLayout.item) else {
+            return
+        }
+        setTarget(target, source: .pointer)
+        hideTooltip(animated: false)
+        NSMenu.popUpContextMenu(menu, with: event, for: target)
     }
 
     // MARK: - Private Builders
@@ -571,7 +748,9 @@ public final class LauncherRadialView: NSView {
         CATransaction.setDisableActions(true)
 
         rootContainer.layer?.transform = CATransform3DIdentity
-        rootContainer.frame = fullRect
+        // The disc is centered inside this view, which may be larger than the page while a folder
+        // transition keeps the window at the larger of the two page sizes.
+        rootContainer.frame = CGRect(origin: centeredRootOrigin(for: size), size: size)
 
         let discRect = CGRect(
             x: layout.center.x - layout.outerDiscRadius,
@@ -609,9 +788,9 @@ public final class LauncherRadialView: NSView {
         solidBackdropMaskLayer.frame = CGRect(origin: .zero, size: discRect.size)
         solidBackdropMaskLayer.path = solidMaskPath
 
-        // Concentric ring guides
+        // Concentric ring guides (optional)
         let guidesPath = CGMutablePath()
-        for ring in layout.rings {
+        for ring in layout.rings where currentAppearance.showRingGuides {
             let r = ring.radius
             guidesPath.addEllipse(in: CGRect(
                 x: layout.center.x - r,
@@ -651,18 +830,24 @@ public final class LauncherRadialView: NSView {
 
         let effectiveDark = isEffectiveDarkAppearance()
         let motion = AccessibilitySupport.effectiveMotionStyle(for: appearance)
+        let accent = appearance.accent.nsColor
         let runningSnapshot = applicationService.runningApplicationsSnapshot()
 
         for ring in layout.rings {
             for itemLayout in ring.items {
-                let iconImage = iconCache.icon(for: itemLayout.item)
+                let iconImage: NSImage
                 let isMissing: Bool
                 let isRunning: Bool
-                if case .application(let ref) = itemLayout.item.kind {
+                switch itemLayout.item.kind {
+                case .application(let ref):
                     let resolution = applicationService.resolve(ref)
+                    iconImage = iconCache.icon(for: ref, resolution: resolution)
                     isMissing = !resolution.isAvailable
-                    isRunning = !isMissing && runningSnapshot.isRunning(ref, resolvedURL: resolution.resolvedURL)
-                } else {
+                    isRunning = appearance.showRunningIndicators
+                        && !isMissing
+                        && runningSnapshot.isRunning(ref, resolvedURL: resolution.resolvedURL)
+                case .folder(let folderPage):
+                    iconImage = iconCache.folderIcon(for: folderPage)
                     isMissing = false
                     isRunning = false
                 }
@@ -674,16 +859,9 @@ public final class LauncherRadialView: NSView {
                     isRunning: isRunning,
                     hoverScale: CGFloat(appearance.hoverScale),
                     motionStyle: motion,
-                    isDark: effectiveDark
+                    isDark: effectiveDark,
+                    accent: accent
                 )
-                itemView.onHoverChanged = { [weak self] hovered in
-                    guard let self else { return }
-                    if hovered {
-                        self.showTooltip(for: itemLayout, isMissing: isMissing)
-                    } else {
-                        self.hideTooltip(animated: true)
-                    }
-                }
                 itemView.onActivate = { [weak self] item in
                     self?.onItemActivated?(item)
                 }
@@ -756,11 +934,283 @@ public final class LauncherRadialView: NSView {
         } else {
             warningBanner.isHidden = true
         }
+
+        updateTitlePill()
     }
 
     @objc private func handleEditButtonClick() {
         onRequestEditSettings?()
     }
+
+    // MARK: - Targeting (Pointer + Keyboard)
+    //
+    // One "target" item at a time: the item Return or a background click activates. The pointer targets the
+    // item whose circular hit area contains it (or, with magnetic selection, the nearest item anywhere on the disc
+    // annulus); the keyboard targets via arrows, Tab, or type-to-search. A single tracking area on this view drives
+    // pointer targeting, avoiding the overlapping square tracking areas per item that double-highlighted dense rings.
+
+    public override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = hoverTrackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    public override func mouseEntered(with event: NSEvent) {
+        updateHover(atPagePoint: rootContainer.convert(event.locationInWindow, from: nil))
+    }
+
+    public override func mouseMoved(with event: NSEvent) {
+        updateHover(atPagePoint: rootContainer.convert(event.locationInWindow, from: nil))
+    }
+
+    public override func mouseExited(with event: NSEvent) {
+        if targetSource == .pointer {
+            setTarget(nil, source: .pointer)
+        }
+    }
+
+    /// Updates the pointer target for a point in page (root container) coordinates.
+    func updateHover(atPagePoint pagePoint: CGPoint) {
+        setTarget(itemView(atPagePoint: pagePoint), source: .pointer)
+    }
+
+    /// Re-evaluates hover for the current pointer position (e.g. after a page is rebuilt under a still cursor).
+    private func refreshHoverFromCurrentMouseLocation() {
+        guard let window, window.isVisible else { return }
+        updateHover(atPagePoint: rootContainer.convert(window.mouseLocationOutsideOfEventStream, from: nil))
+    }
+
+    private var itemViews: [LauncherItemView] {
+        activePageContainer.subviews.compactMap { $0 as? LauncherItemView }
+    }
+
+    private func itemView(atPagePoint pagePoint: CGPoint) -> LauncherItemView? {
+        guard let layout = currentLayout else { return nil }
+        if !warningBanner.isHidden, warningBanner.frame.contains(pagePoint) {
+            return nil
+        }
+        let point = activePageContainer.convert(pagePoint, from: rootContainer)
+        let distanceFromCenter = hypot(pagePoint.x - layout.center.x, pagePoint.y - layout.center.y)
+        let onDiscAnnulus = distanceFromCenter <= layout.outerDiscRadius
+            && distanceFromCenter >= max(innerHoleRadius(for: layout), layout.centerControlFrame.width * 0.5)
+
+        var best: (view: LauncherItemView, distance: CGFloat)?
+        for itemView in itemViews {
+            let center = CGPoint(x: itemView.frame.midX, y: itemView.frame.midY)
+            let distance = hypot(point.x - center.x, point.y - center.y)
+            let hitRadius = itemView.frame.width * 0.5
+            // Magnetic: anywhere on the annulus within a generous radius; strict: inside the item's circle.
+            let reach = (magneticSelection && onDiscAnnulus) ? hitRadius * 2.5 : hitRadius
+            guard distance <= reach else { continue }
+            if best == nil || distance < best!.distance {
+                best = (itemView, distance)
+            }
+        }
+        return best?.view
+    }
+
+    private func setTarget(_ newValue: LauncherItemView?, source: TargetSource) {
+        // A still pointer must not steal the target back from the keyboard (e.g. after a page rebuild).
+        if source == .pointer, targetSource == .keyboard, newValue == nil, targetItemView != nil {
+            return
+        }
+        guard newValue !== targetItemView || source != targetSource else { return }
+        targetItemView?.setTargetState(.none)
+        targetItemView = newValue
+        targetSource = source
+        if let newValue {
+            newValue.setTargetState(source == .keyboard ? .keyboardFocused : .hovered)
+            showTooltip(for: newValue.itemLayout, isMissing: newValue.isMissing)
+        } else {
+            hideTooltip(animated: true)
+        }
+    }
+
+    // MARK: - Keyboard Navigation & Type-to-Search
+
+    /// Handles a key press while the launcher is key. Returns `false` for keys the panel should handle itself
+    /// (Escape to close / Delete to go back when there is no search text, and ⌘ shortcuts).
+    public func handleKeyDown(_ event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option])
+        if modifiers.contains(.command) { return false }
+
+        switch Int(event.keyCode) {
+        case 53: // Escape: clear the search first, then let the panel close
+            guard !searchQuery.isEmpty else { return false }
+            updateSearch("")
+            return true
+        case 51, 117: // Delete / Forward Delete: edit the search, otherwise go back a level
+            guard !searchQuery.isEmpty else { return false }
+            updateSearch(String(searchQuery.dropLast()))
+            return true
+        case 36, 76: // Return / Enter
+            activateTarget()
+            return true
+        case 48: // Tab / Shift-Tab
+            moveTargetSequentially(forward: !event.modifierFlags.contains(.shift))
+            return true
+        case 123:
+            moveTarget(direction: CGVector(dx: -1, dy: 0))
+            return true
+        case 124:
+            moveTarget(direction: CGVector(dx: 1, dy: 0))
+            return true
+        case 125:
+            moveTarget(direction: CGVector(dx: 0, dy: 1)) // flipped coordinates: +y is down
+            return true
+        case 126:
+            moveTarget(direction: CGVector(dx: 0, dy: -1))
+            return true
+        case 49 where searchQuery.isEmpty: // Space with no search text activates, like a button
+            activateTarget()
+            return true
+        default:
+            break
+        }
+
+        guard modifiers.isEmpty || modifiers == .option,
+              let characters = event.characters, !characters.isEmpty,
+              characters.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else {
+            // Swallow other keys quietly instead of beeping.
+            return true
+        }
+        updateSearch(searchQuery + characters)
+        return true
+    }
+
+    /// Applies a search query: dims non-matching items and keyboard-targets the best match.
+    func updateSearch(_ query: String) {
+        searchQuery = query
+        let views = itemViews
+        if query.isEmpty {
+            views.forEach { $0.setDimmed(false) }
+            if targetSource == .keyboard {
+                setTarget(nil, source: .keyboard)
+                targetSource = .pointer
+            }
+            updateTitlePill()
+            return
+        }
+        let names = views.map(\.itemLayout.item.displayName)
+        for (view, name) in zip(views, names) {
+            view.setDimmed(LauncherSearch.matchScore(query: query, name: name) == nil)
+        }
+        if let best = LauncherSearch.bestMatchIndex(query: query, names: names) {
+            setTarget(views[best], source: .keyboard)
+        } else {
+            setTarget(nil, source: .keyboard)
+        }
+        updateTitlePill()
+    }
+
+    private func activateTarget() {
+        guard let target = targetItemView else {
+            NSSound.beep()
+            return
+        }
+        onItemActivated?(target.itemLayout.item)
+    }
+
+    /// Candidates for keyboard movement: search matches while searching, otherwise every item.
+    private var navigableItemViews: [LauncherItemView] {
+        let views = itemViews
+        guard !searchQuery.isEmpty else { return views }
+        return views.filter { !$0.isDimmed }
+    }
+
+    /// Tab order: inner ring first, clockwise from each ring's starting angle (the layout's order).
+    private func moveTargetSequentially(forward: Bool) {
+        let views = navigableItemViews
+        guard !views.isEmpty else { return }
+        let next: Int
+        if let current = targetItemView, let index = views.firstIndex(where: { $0 === current }) {
+            next = (index + (forward ? 1 : views.count - 1)) % views.count
+        } else {
+            next = forward ? 0 : views.count - 1
+        }
+        setTarget(views[next], source: .keyboard)
+    }
+
+    /// Spatial navigation: picks the item lying most directly in `direction` from the current target
+    /// (or from the disc centre when nothing is targeted yet), favouring closer items.
+    func moveTarget(direction: CGVector) {
+        guard let layout = currentLayout else { return }
+        let views = navigableItemViews
+        guard !views.isEmpty else { return }
+        let current = targetItemView.flatMap { target in views.contains { $0 === target } ? target : nil }
+        let origin = current?.itemLayout.center ?? layout.center
+        let length = hypot(direction.dx, direction.dy)
+        guard length > 0 else { return }
+        let unit = CGVector(dx: direction.dx / length, dy: direction.dy / length)
+
+        var best: (view: LauncherItemView, score: CGFloat)?
+        for view in views where view !== current {
+            let center = view.itemLayout.center
+            let offset = CGVector(dx: center.x - origin.x, dy: center.y - origin.y)
+            let distance = hypot(offset.dx, offset.dy)
+            guard distance > 0.5 else { continue }
+            let cosine = (offset.dx * unit.dx + offset.dy * unit.dy) / distance
+            guard cosine > 0.25 else { continue } // within ~75° of the requested direction
+            let score = distance * (1 + 2.5 * (1 - cosine))
+            if best == nil || score < best!.score {
+                best = (view, score)
+            }
+        }
+        if let best {
+            setTarget(best.view, source: .keyboard)
+        } else if current == nil, let first = views.first {
+            setTarget(first, source: .keyboard)
+        }
+    }
+
+    /// Updates the pill on the disc's top edge: the search query while searching, else the folder path.
+    private func updateTitlePill() {
+        guard let layout = currentLayout else { return }
+        let text: String?
+        let symbol: String?
+        if !searchQuery.isEmpty {
+            let hasMatch = itemViews.contains { !$0.isDimmed }
+            text = hasMatch ? searchQuery : "No match for “\(searchQuery)”"
+            symbol = "magnifyingglass"
+        } else if !isAtRoot {
+            text = breadcrumbTitle ?? currentFolderTitle
+            symbol = "folder"
+        } else {
+            text = nil
+            symbol = nil
+        }
+
+        guard let text else {
+            titlePill.isHidden = true
+            return
+        }
+        titlePill.setText(text, symbolName: symbol)
+        let size = titlePill.fittingPillSize(maxWidth: max(120, layout.outerDiscRadius * 1.4))
+        titlePill.frame = CGRect(
+            x: (layout.center.x - size.width * 0.5).rounded(),
+            y: (layout.center.y - layout.outerDiscRadius - size.height * 0.5).rounded(),
+            width: size.width,
+            height: size.height
+        )
+        titlePill.isHidden = false
+    }
+
+    /// Item currently targeted by pointer or keyboard (exposed for tests).
+    var hoveredItemIDForTesting: UUID? { targetItemView?.itemLayout.itemID }
+    var targetIsKeyboardFocusedForTesting: Bool { targetItemView != nil && targetSource == .keyboard }
+    var dimmedItemIDsForTesting: Set<UUID> { Set(itemViews.filter(\.isDimmed).map(\.itemLayout.itemID)) }
+    var titlePillTextForTesting: String? { titlePill.isHidden ? nil : titlePill.text }
+    var activePageContainerForTesting: NSView { activePageContainer }
+    var outgoingPageContainersForTesting: [NSView] { outgoingPageContainers }
 
     private func showTooltip(for itemLayout: ItemLayout, isMissing: Bool) {
         guard showTooltips, let layout = currentLayout else { return }
@@ -831,7 +1281,8 @@ public final class LauncherRadialView: NSView {
 
     private func removeItemEntranceAnimations(in container: NSView) {
         for subview in container.subviews {
-            subview.layer?.removeAnimation(forKey: "orbital.open.radiate")
+            subview.layer?.removeAnimation(forKey: Self.bloomTransformKey)
+            subview.layer?.removeAnimation(forKey: Self.bloomOpacityKey)
         }
     }
 
@@ -914,24 +1365,30 @@ private final class FlippedView: NSView {
 
 @MainActor
 private final class LauncherItemView: NSView {
-    var onHoverChanged: ((Bool) -> Void)?
+    enum TargetState {
+        case none
+        case hovered
+        case keyboardFocused
+    }
+
     var onActivate: ((OrbitalItem) -> Void)?
 
-    private let itemLayout: ItemLayout
+    let itemLayout: ItemLayout
+    let isMissing: Bool
+    private(set) var isDimmed = false
     private let hoverScale: CGFloat
     private let motionStyle: MotionStyle
     private let isDark: Bool
-    private let isMissing: Bool
     private let isRunning: Bool
 
     private let highlightLayer = CALayer()
+    private let focusRingLayer = CALayer()
     private let runningDotLayer = CALayer()
     private let iconImageView = NSImageView()
-    private var trackingArea: NSTrackingArea?
-    private var isHovered = false
+    private var targetState: TargetState = .none
     private var isPressed = false
-
-    var itemCenter: CGPoint { itemLayout.center }
+    /// True between a mouseDown on this item and the matching mouseUp.
+    private var isTrackingPress = false
 
     override var isFlipped: Bool { true }
 
@@ -942,7 +1399,8 @@ private final class LauncherItemView: NSView {
         isRunning: Bool,
         hoverScale: CGFloat,
         motionStyle: MotionStyle,
-        isDark: Bool
+        isDark: Bool,
+        accent: NSColor
     ) {
         self.itemLayout = itemLayout
         self.hoverScale = hoverScale
@@ -957,15 +1415,19 @@ private final class LauncherItemView: NSView {
 
         highlightLayer.frame = bounds
         highlightLayer.cornerRadius = bounds.width * 0.5
-        highlightLayer.backgroundColor = (isDark
-            ? NSColor.white.withAlphaComponent(0.18)
-            : NSColor.black.withAlphaComponent(0.10)).cgColor
-        highlightLayer.borderColor = (isDark
-            ? NSColor.white.withAlphaComponent(0.30)
-            : NSColor.black.withAlphaComponent(0.16)).cgColor
+        highlightLayer.backgroundColor = LauncherPalette.hoverFill(accent: accent, isDark: isDark).cgColor
+        highlightLayer.borderColor = LauncherPalette.hoverBorder(accent: accent, isDark: isDark).cgColor
         highlightLayer.borderWidth = 1.0
         highlightLayer.opacity = 0.0
         layer?.addSublayer(highlightLayer)
+
+        // Keyboard focus ring: a crisp accent ring just outside the highlight.
+        focusRingLayer.frame = bounds.insetBy(dx: -2.5, dy: -2.5)
+        focusRingLayer.cornerRadius = focusRingLayer.frame.width * 0.5
+        focusRingLayer.borderColor = LauncherPalette.focusRing(accent: accent).cgColor
+        focusRingLayer.borderWidth = 2.0
+        focusRingLayer.opacity = 0.0
+        layer?.addSublayer(focusRingLayer)
 
         let iconSize = itemLayout.iconFrame.size
         iconImageView.frame = CGRect(
@@ -1012,60 +1474,66 @@ private final class LauncherItemView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let existing = trackingArea {
-            removeTrackingArea(existing)
-        }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingArea = area
-    }
-
     override func hitTest(_ point: NSPoint) -> NSView? {
         let local = convert(point, from: superview)
-        let r = bounds.width * 0.5
-        let dist = hypot(local.x - r, local.y - r)
-        return dist <= r ? self : nil
+        return containsInCircle(local) ? self : nil
     }
 
-    override func mouseEntered(with event: NSEvent) {
-        guard !isHovered else { return }
-        isHovered = true
+    /// Hover / keyboard focus is driven by the parent radial view.
+    func setTargetState(_ newState: TargetState) {
+        guard newState != targetState else { return }
+        targetState = newState
+        if newState == .none {
+            isPressed = false
+        }
         updateScaleAndHighlight()
-        onHoverChanged?(true)
     }
 
-    override func mouseExited(with event: NSEvent) {
-        let wasActive = isHovered || isPressed
-        isHovered = false
-        isPressed = false
-        if wasActive {
-            updateScaleAndHighlight()
-            onHoverChanged?(false)
+    /// Pressed appearance, also driven by the radial view for magnetic background clicks.
+    func setPressed(_ pressed: Bool) {
+        guard pressed != isPressed else { return }
+        isPressed = pressed
+        updateScaleAndHighlight()
+    }
+
+    /// Dims items that don't match the current type-to-search query.
+    func setDimmed(_ dimmed: Bool) {
+        guard dimmed != isDimmed else { return }
+        isDimmed = dimmed
+        let target: CGFloat = dimmed ? 0.22 : 1.0
+        if motionStyle == .disabled {
+            alphaValue = target
+        } else {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.12
+                animator().alphaValue = target
+            }
         }
     }
 
     override func mouseDown(with event: NSEvent) {
-        isPressed = true
-        updateScaleAndHighlight()
+        isTrackingPress = true
+        setPressed(true)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isTrackingPress else { return }
+        setPressed(containsInCircle(convert(event.locationInWindow, from: nil)))
     }
 
     override func mouseUp(with event: NSEvent) {
-        let local = convert(event.locationInWindow, from: nil)
-        let r = bounds.width * 0.5
-        let inside = hypot(local.x - r, local.y - r) <= r
-        let wasPressed = isPressed
-        isPressed = false
-        updateScaleAndHighlight()
-        if wasPressed && inside {
+        let inside = containsInCircle(convert(event.locationInWindow, from: nil))
+        let wasTracking = isTrackingPress
+        isTrackingPress = false
+        setPressed(false)
+        if wasTracking && inside {
             onActivate?(itemLayout.item)
         }
+    }
+
+    private func containsInCircle(_ local: CGPoint) -> Bool {
+        let r = bounds.width * 0.5
+        return hypot(local.x - r, local.y - r) <= r
     }
 
     override func accessibilityPerformPress() -> Bool {
@@ -1076,6 +1544,7 @@ private final class LauncherItemView: NSView {
     private func updateScaleAndHighlight() {
         guard let layer else { return }
 
+        let isTargeted = targetState != .none
         let targetScale: CGFloat
         let targetHighlight: Float
         let duration: CFTimeInterval
@@ -1084,7 +1553,7 @@ private final class LauncherItemView: NSView {
             targetScale = motionStyle == .full ? 0.94 : 1.0
             targetHighlight = 1.0
             duration = 0.08
-        } else if isHovered {
+        } else if isTargeted {
             targetScale = motionStyle == .full ? hoverScale : 1.0
             targetHighlight = 0.92
             duration = 0.10
@@ -1093,6 +1562,7 @@ private final class LauncherItemView: NSView {
             targetHighlight = 0.0
             duration = 0.11
         }
+        let targetFocusRing: Float = targetState == .keyboardFocused ? 1.0 : 0.0
 
         let targetTransform = LauncherRadialView.centeredScaleTransform(scale: targetScale, size: bounds.size)
 
@@ -1101,6 +1571,7 @@ private final class LauncherItemView: NSView {
             CATransaction.setDisableActions(true)
             layer.transform = targetTransform
             highlightLayer.opacity = targetHighlight
+            focusRingLayer.opacity = targetFocusRing
             CATransaction.commit()
             return
         }
@@ -1118,12 +1589,20 @@ private final class LauncherItemView: NSView {
         hiAnim.duration = duration
         hiAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
 
+        let ringAnim = CABasicAnimation(keyPath: "opacity")
+        ringAnim.fromValue = focusRingLayer.presentation()?.opacity ?? focusRingLayer.opacity
+        ringAnim.toValue = targetFocusRing
+        ringAnim.duration = duration
+        ringAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layer.transform = targetTransform
         layer.add(scaleAnim, forKey: "orbital.item.scale")
         highlightLayer.opacity = targetHighlight
         highlightLayer.add(hiAnim, forKey: "orbital.item.highlight")
+        focusRingLayer.opacity = targetFocusRing
+        focusRingLayer.add(ringAnim, forKey: "orbital.item.focus")
         CATransaction.commit()
     }
 
@@ -1349,6 +1828,11 @@ private final class LauncherCenterButton: NSView {
 @MainActor
 private final class PillLabelView: NSView {
     private let textField = NSTextField(labelWithString: "")
+    private let symbolView = NSImageView()
+    private var symbolName: String?
+
+    /// Decorative pills let clicks fall through to whatever is underneath.
+    var ignoresHitTesting = false
 
     var text: String = "" {
         didSet {
@@ -1366,11 +1850,34 @@ private final class PillLabelView: NSView {
         textField.lineBreakMode = .byTruncatingTail
         textField.alignment = .center
         addSubview(textField)
+        symbolView.imageScaling = .scaleProportionallyDown
+        symbolView.isHidden = true
+        addSubview(symbolView)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        ignoresHitTesting ? nil : super.hitTest(point)
+    }
+
+    /// Sets the text with an optional leading SF Symbol.
+    func setText(_ newText: String, symbolName newSymbol: String?) {
+        text = newText
+        guard newSymbol != symbolName else { return }
+        symbolName = newSymbol
+        if let newSymbol {
+            let config = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold)
+            symbolView.image = NSImage(systemSymbolName: newSymbol, accessibilityDescription: nil)?.withSymbolConfiguration(config)
+            symbolView.isHidden = false
+        } else {
+            symbolView.image = nil
+            symbolView.isHidden = true
+        }
+        needsLayout = true
     }
 
     func applyStyle(isDark: Bool, prominent: Bool) {
@@ -1380,18 +1887,27 @@ private final class PillLabelView: NSView {
             bg = isDark ? NSColor(white: 0.08, alpha: 0.88) : NSColor(white: 0.14, alpha: 0.88)
             fg = .white
         } else {
-            bg = isDark ? NSColor.black.withAlphaComponent(0.36) : NSColor.white.withAlphaComponent(0.75)
+            // Straddles the disc edge, so it needs to read clearly over any desktop.
+            bg = isDark ? NSColor(white: 0.17, alpha: 0.95) : NSColor(white: 0.985, alpha: 0.95)
             fg = isDark ? NSColor.white.withAlphaComponent(0.92) : NSColor.labelColor
+            layer?.shadowColor = NSColor.black.cgColor
+            layer?.shadowOpacity = isDark ? 0.35 : 0.14
+            layer?.shadowRadius = 4
+            layer?.shadowOffset = CGSize(width: 0, height: -1)
         }
         layer?.backgroundColor = bg.cgColor
         layer?.borderColor = (isDark ? NSColor.white.withAlphaComponent(0.18) : NSColor.black.withAlphaComponent(0.10)).cgColor
         layer?.borderWidth = 0.75
         textField.textColor = fg
+        symbolView.contentTintColor = fg.withAlphaComponent(0.8)
     }
+
+    private var symbolWidth: CGFloat { symbolView.isHidden ? 0 : 12 }
+    private var symbolGap: CGFloat { symbolView.isHidden ? 0 : 5 }
 
     func fittingPillSize(maxWidth: CGFloat) -> CGSize {
         textField.sizeToFit()
-        let w = min(maxWidth, ceil(textField.frame.width) + 18)
+        let w = min(maxWidth, ceil(textField.frame.width) + 18 + symbolWidth + symbolGap)
         let h = ceil(textField.frame.height) + 8
         return CGSize(width: w, height: h)
     }
@@ -1399,7 +1915,18 @@ private final class PillLabelView: NSView {
     override func layout() {
         super.layout()
         layer?.cornerRadius = bounds.height * 0.5
-        textField.frame = CGRect(x: 9, y: (bounds.height - textField.fittingSize.height) * 0.5, width: max(0, bounds.width - 18), height: textField.fittingSize.height)
+        let textHeight = textField.fittingSize.height
+        let leading: CGFloat = 9
+        if !symbolView.isHidden {
+            symbolView.frame = CGRect(x: leading, y: (bounds.height - 12) * 0.5, width: symbolWidth, height: 12)
+        }
+        let textX = leading + symbolWidth + symbolGap
+        textField.frame = CGRect(
+            x: textX,
+            y: (bounds.height - textHeight) * 0.5,
+            width: max(0, bounds.width - textX - leading),
+            height: textHeight
+        )
     }
 }
 

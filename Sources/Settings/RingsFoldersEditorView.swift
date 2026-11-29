@@ -16,6 +16,83 @@ private final class RingsFoldersEditorState: ObservableObject {
     @Published var expandedRingSettings: Set<UUID> = []
     @Published var pendingDeleteItem: OrbitalItem?
     @Published var pendingDeleteRing: OrbitalRing?
+
+    // MARK: Live drag reordering
+
+    /// Item currently being dragged from this editor.
+    @Published var draggingItemID: UUID?
+    /// Ring order shown while dragging (rows slide apart to open a gap); `nil` means the saved order.
+    @Published var previewRings: [OrbitalRing]?
+    /// Sidebar page currently under a drag, for highlighting.
+    @Published var targetedFolderID: UUID?
+
+    private var dragEndTimer: Timer?
+    private var releasedTicks = 0
+
+    func beginDrag(_ itemID: UUID) {
+        draggingItemID = itemID
+        previewRings = nil
+        watchForCancelledDrag()
+    }
+
+    /// Ends the drag; any preview order is dropped (animating back to the saved order if not committed).
+    func endDrag() {
+        draggingItemID = nil
+        previewRings = nil
+        targetedFolderID = nil
+        dragEndTimer?.invalidate()
+        dragEndTimer = nil
+    }
+
+    /// SwiftUI has no callback for a drag released outside every drop target, so while a drag is active this
+    /// checks whether the mouse button is up. A successful drop ends the drag first, within the same mouse-up;
+    /// otherwise, after two quiet ticks (matching the system's snap-back of the drag image), the preview reverts.
+    private func watchForCancelledDrag() {
+        dragEndTimer?.invalidate()
+        releasedTicks = 0
+        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                guard self.draggingItemID != nil else {
+                    self.dragEndTimer?.invalidate()
+                    self.dragEndTimer = nil
+                    return
+                }
+                if NSEvent.pressedMouseButtons & 1 == 0 {
+                    self.releasedTicks += 1
+                    if self.releasedTicks >= 2 {
+                        self.endDrag()
+                    }
+                } else {
+                    self.releasedTicks = 0
+                }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        dragEndTimer = timer
+    }
+}
+
+/// Routes drop events to closures so rows and ring cards can drive the live reorder preview.
+private struct ReorderDropDelegate: DropDelegate {
+    let onEnter: @MainActor () -> Void
+    let onPerform: @MainActor (DropInfo) -> Bool
+
+    func validateDrop(info: DropInfo) -> Bool {
+        info.hasItemsConforming(to: [.plainText])
+    }
+
+    func dropEntered(info: DropInfo) {
+        onEnter()
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        onPerform(info)
+    }
 }
 
 /// Full native editor for concentric rings, virtual folders, drag-and-drop item movement,
@@ -23,6 +100,8 @@ private final class RingsFoldersEditorState: ObservableObject {
 public struct RingsFoldersEditorView: View {
     @ObservedObject var model: OrbitalAppModel
     @StateObject private var viewState = RingsFoldersEditorState()
+    @Namespace private var rowNamespace
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(model: OrbitalAppModel) {
         self.model = model
@@ -30,6 +109,21 @@ public struct RingsFoldersEditorView: View {
 
     private var selectedPage: OrbitalPage {
         model.currentSelectedPage
+    }
+
+    /// Rings as shown: the live drag preview while dragging, otherwise the saved order.
+    private var displayedRings: [OrbitalRing] {
+        viewState.previewRings ?? selectedPage.rings
+    }
+
+    /// Changes whenever rings or items are reordered (drag preview, arrow buttons, Move to, Undo),
+    /// driving one shared reorder animation.
+    private var orderSignature: [[UUID]] {
+        displayedRings.map { [$0.id] + $0.items.map(\.id) }
+    }
+
+    private var reorderAnimation: Animation {
+        reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.32, dampingFraction: 0.86)
     }
 
     private var isEditingRoot: Bool {
@@ -68,10 +162,16 @@ public struct RingsFoldersEditorView: View {
         )) {
             if let ringID = viewState.appPickerTargetRingID {
                 ApplicationPickerView(
-                    applicationService: model.applicationService,
-                    iconCache: model.iconCache,
-                    onSelect: { discovered in
-                        model.addApplication(discovered, toRing: ringID, onPage: selectedPage.id)
+                    iconCache: model.pickerIconCache,
+                    existingPaths: model.applicationPaths(onPage: selectedPage.id),
+                    loadApplications: { refresh in
+                        await model.discoveredApplications(refresh: refresh)
+                    },
+                    browseForApplication: {
+                        model.applicationService.chooseApplicationViaPanel()
+                    },
+                    onAdd: { apps in
+                        model.addApplications(apps, toRing: ringID, onPage: selectedPage.id)
                         viewState.appPickerTargetRingID = nil
                     },
                     onCancel: {
@@ -133,6 +233,7 @@ public struct RingsFoldersEditorView: View {
         }
         .onChange(of: model.selectedPageID) { _, _ in
             viewState.editingPageName = selectedPage.name
+            viewState.endDrag()
         }
     }
 
@@ -177,10 +278,25 @@ public struct RingsFoldersEditorView: View {
                                 RoundedRectangle(cornerRadius: 6)
                                     .fill(isSelected ? Color.accentColor : Color.clear)
                             )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .strokeBorder(Color.accentColor, lineWidth: 2)
+                                    .opacity(viewState.targetedFolderID == entry.page.id ? 1 : 0)
+                            )
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .onDrop(of: [.plainText], isTargeted: nil) { providers in
+                        .animation(.easeOut(duration: 0.12), value: viewState.targetedFolderID == entry.page.id)
+                        .onDrop(of: [.plainText], isTargeted: Binding(
+                            get: { viewState.targetedFolderID == entry.page.id },
+                            set: { targeted in
+                                if targeted {
+                                    viewState.targetedFolderID = entry.page.id
+                                } else if viewState.targetedFolderID == entry.page.id {
+                                    viewState.targetedFolderID = nil
+                                }
+                            }
+                        )) { providers in
                             handleDropOntoFolder(providers: providers, targetPageID: entry.page.id)
                         }
                     }
@@ -302,7 +418,7 @@ public struct RingsFoldersEditorView: View {
             Divider()
 
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 14) {
                     if selectedPage.rings.isEmpty {
                         VStack(spacing: 8) {
                             Text("This page has no rings.")
@@ -314,12 +430,13 @@ public struct RingsFoldersEditorView: View {
                         .frame(maxWidth: .infinity)
                         .padding(32)
                     } else {
-                        ForEach(Array(selectedPage.rings.enumerated()), id: \.element.id) { ringIndex, ring in
-                            ringCard(ring: ring, index: ringIndex, totalCount: selectedPage.rings.count)
+                        ForEach(Array(displayedRings.enumerated()), id: \.element.id) { ringIndex, ring in
+                            ringCard(ring: ring, index: ringIndex, totalCount: displayedRings.count)
                         }
                     }
                 }
                 .padding(12)
+                .animation(reorderAnimation, value: orderSignature)
             }
         }
     }
@@ -468,11 +585,22 @@ public struct RingsFoldersEditorView: View {
         .clipShape(RoundedRectangle(cornerRadius: 10))
         .overlay(
             RoundedRectangle(cornerRadius: 10)
-                .stroke(Color.secondary.opacity(0.18), lineWidth: 1)
+                .stroke(isLandingRing(ring) ? Color.accentColor.opacity(0.85) : Color.secondary.opacity(0.18),
+                        lineWidth: isLandingRing(ring) ? 1.5 : 1)
         )
-        .onDrop(of: [.plainText], isTargeted: nil) { providers in
-            handleDropOntoRing(providers: providers, targetRingID: ring.id, insertIndex: nil)
-        }
+        .animation(.easeOut(duration: 0.15), value: isLandingRing(ring))
+        .onDrop(of: [.plainText], delegate: ReorderDropDelegate(
+            onEnter: { previewDrag(toRing: ring.id, over: nil) },
+            onPerform: { info in
+                performReorderDrop(info: info, fallbackRingID: ring.id, fallbackIndex: nil)
+            }
+        ))
+    }
+
+    /// The ring that will receive the dragged item (highlighted while dragging).
+    private func isLandingRing(_ ring: OrbitalRing) -> Bool {
+        guard viewState.previewRings != nil, let dragging = viewState.draggingItemID else { return false }
+        return ring.items.contains { $0.id == dragging }
     }
 
     @ViewBuilder
@@ -484,6 +612,14 @@ public struct RingsFoldersEditorView: View {
             return nil
         }()
         let isMissing = (resolution?.isAvailable == false)
+        let rowIcon: NSImage = {
+            switch item.kind {
+            case .application(let ref):
+                return model.iconCache.icon(for: ref, resolution: resolution ?? model.applicationService.resolve(ref))
+            case .folder(let folderPage):
+                return model.iconCache.folderIcon(for: folderPage)
+            }
+        }()
 
         HStack(spacing: 8) {
             Image(systemName: "line.3.horizontal")
@@ -491,7 +627,7 @@ public struct RingsFoldersEditorView: View {
                 .font(.caption)
                 .fixedSize()
 
-            Image(nsImage: model.iconCache.icon(for: item))
+            Image(nsImage: rowIcon)
                 .resizable()
                 .aspectRatio(contentMode: .fit)
                 .frame(width: 24, height: 24)
@@ -584,39 +720,7 @@ public struct RingsFoldersEditorView: View {
                 .disabled(itemIndex >= ring.items.count - 1)
                 .help("Move later on ring")
 
-                Menu {
-                    if case .folder(let folderPage) = item.kind {
-                        Button("Open Folder") {
-                            model.selectedPageID = folderPage.id
-                        }
-                        Divider()
-                    }
-                    if selectedPage.rings.count > 1 {
-                        Menu("Move to Ring") {
-                            ForEach(selectedPage.rings) { destRing in
-                                if destRing.id != ring.id {
-                                    Button(destRing.name) {
-                                        model.moveItem(itemID: item.id, toPage: selectedPage.id, ringID: destRing.id)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Menu("Move to Page / Folder") {
-                        ForEach(model.flattenedPages, id: \.page.id) { entry in
-                            if entry.page.id != selectedPage.id {
-                                Button(String(repeating: "  ", count: entry.depth) + entry.page.name) {
-                                    model.moveItem(itemID: item.id, intoFolderPage: entry.page.id)
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    Image(systemName: "arrow.right.square")
-                }
-                .menuStyle(.borderlessButton)
-                .frame(width: 20)
-                .help("Move item to another ring or folder")
+                moveMenu(for: item, currentRing: ring)
 
                 Button(role: .destructive) {
                     if case .folder(let folderPage) = item.kind, !folderPage.isEmpty {
@@ -637,17 +741,163 @@ public struct RingsFoldersEditorView: View {
         .padding(.vertical, 6)
         .background(Color(nsColor: .windowBackgroundColor).opacity(0.65))
         .clipShape(RoundedRectangle(cornerRadius: 7))
+        .opacity(isDragPlaceholder(item) ? 0.4 : 1)
+        .overlay(
+            // While dragging, the dragged row stays in its landing slot as a dashed placeholder.
+            RoundedRectangle(cornerRadius: 7)
+                .strokeBorder(Color.accentColor.opacity(0.8), style: StrokeStyle(lineWidth: 1.5, dash: [5, 3]))
+                .opacity(isDragPlaceholder(item) ? 1 : 0)
+        )
+        .matchedGeometryEffect(id: item.id, in: rowNamespace)
         .onTapGesture(count: 2) {
             if case .folder(let folderPage) = item.kind {
                 model.selectedPageID = folderPage.id
             }
         }
-        .onDrag {
-            NSItemProvider(object: item.id.uuidString as NSString)
+        .onDrag({
+            viewState.beginDrag(item.id)
+            return NSItemProvider(object: item.id.uuidString as NSString)
+        }, preview: {
+            dragPreview(name: item.displayName, icon: rowIcon)
+        })
+        .onDrop(of: [.plainText], delegate: ReorderDropDelegate(
+            onEnter: { previewDrag(toRing: ring.id, over: item.id) },
+            onPerform: { info in
+                performReorderDrop(info: info, fallbackRingID: ring.id, fallbackIndex: itemIndex)
+            }
+        ))
+    }
+
+    private func isDragPlaceholder(_ item: OrbitalItem) -> Bool {
+        viewState.previewRings != nil && viewState.draggingItemID == item.id
+    }
+
+    /// Compact chip that follows the pointer while dragging.
+    private func dragPreview(name: String, icon: NSImage) -> some View {
+        HStack(spacing: 8) {
+            Image(nsImage: icon)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 22, height: 22)
+            Text(name)
+                .font(.callout.weight(.medium))
+                .lineLimit(1)
         }
-        .onDrop(of: [.plainText], isTargeted: nil) { providers in
-            handleDropOntoRing(providers: providers, targetRingID: ring.id, insertIndex: itemIndex)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.accentColor.opacity(0.6), lineWidth: 1)
+        )
+    }
+
+    /// "Move to" menu: other rings on this page, then every page/folder in the hierarchy.
+    /// Destinations that would be a no-op or create a cycle are shown disabled instead of failing afterwards.
+    @ViewBuilder
+    private func moveMenu(for item: OrbitalItem, currentRing: OrbitalRing) -> some View {
+        Menu {
+            if selectedPage.rings.count > 1 {
+                Section("Move to Ring") {
+                    ForEach(selectedPage.rings) { destination in
+                        Button {
+                            model.moveItem(itemID: item.id, toPage: selectedPage.id, ringID: destination.id)
+                        } label: {
+                            Label(destination.name, systemImage: "circle.circle")
+                                .labelStyle(.titleAndIcon)
+                        }
+                        .disabled(destination.id == currentRing.id)
+                    }
+                }
+            }
+            Section("Move to Folder") {
+                ForEach(Self.folderDestinations(in: model.configuration.root), id: \.page.id) { destination in
+                    Button {
+                        model.moveItem(itemID: item.id, intoFolderPage: destination.page.id)
+                    } label: {
+                        Label(destination.path, systemImage: destination.symbolName)
+                            .labelStyle(.titleAndIcon)
+                    }
+                    .disabled(!canMove(item, toPage: destination.page.id))
+                }
+            }
+        } label: {
+            Image(systemName: "arrow.forward.folder")
         }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Move to another ring or folder")
+        .accessibilityLabel("Move \(item.displayName)")
+    }
+
+    /// Every page as a move destination, titled by its path ("Root", "Work", "Work › Design") so nesting is
+    /// clear without indentation, with the folder's own symbol.
+    static func folderDestinations(in root: OrbitalPage) -> [(page: OrbitalPage, path: String, symbolName: String)] {
+        var result: [(page: OrbitalPage, path: String, symbolName: String)] = [(root, root.name, "circle.circle")]
+        func visit(_ page: OrbitalPage, parentPath: String?) {
+            for ring in page.rings {
+                for item in ring.items {
+                    guard case .folder(let child) = item.kind else { continue }
+                    let path = parentPath.map { "\($0) › \(child.name)" } ?? child.name
+                    result.append((child, path, child.symbolName ?? "folder"))
+                    visit(child, parentPath: path)
+                }
+            }
+        }
+        visit(root, parentPath: nil)
+        return result
+    }
+
+    private func canMove(_ item: OrbitalItem, toPage pageID: UUID) -> Bool {
+        guard pageID != selectedPage.id else { return false }
+        if case .failure = FolderNavigator.canMoveItem(item, toPage: pageID, in: model.configuration.root) {
+            return false
+        }
+        return true
+    }
+
+    // MARK: - Live Drag Reordering
+
+    /// Called as a drag enters a row (`itemID`) or a ring's background (`nil`): updates the preview order so rows
+    /// slide apart (animated by the list's shared reorder animation).
+    private func previewDrag(toRing ringID: UUID, over itemID: UUID?) {
+        guard let dragged = viewState.draggingItemID else { return }
+        let rings = viewState.previewRings ?? selectedPage.rings
+        if let moved = RingDragReorder.moving(dragged, in: rings, toRing: ringID, over: itemID) {
+            viewState.previewRings = moved
+        } else if viewState.previewRings == nil, RingDragReorder.locate(dragged, in: rings) != nil {
+            // First target is the row's own slot: start showing the placeholder without moving anything.
+            viewState.previewRings = rings
+        }
+    }
+
+    /// Commits the previewed position (one save, one undo step). Drags that did not start in this editor fall
+    /// back to the item ID carried on the pasteboard.
+    private func performReorderDrop(info: DropInfo, fallbackRingID: UUID, fallbackIndex: Int?) -> Bool {
+        guard let dragged = viewState.draggingItemID else {
+            return handleDropOntoRing(
+                providers: info.itemProviders(for: [.plainText]),
+                targetRingID: fallbackRingID,
+                insertIndex: fallbackIndex
+            )
+        }
+        if let rings = viewState.previewRings,
+           let position = RingDragReorder.locate(dragged, in: rings) {
+            // Saving first means the saved order already equals the preview when the preview is cleared,
+            // so nothing jumps.
+            model.moveItem(
+                itemID: dragged,
+                toPage: selectedPage.id,
+                ringID: rings[position.ringIndex].id,
+                at: position.itemIndex
+            )
+        }
+        viewState.endDrag()
+        return true
     }
 
     @ViewBuilder
@@ -697,7 +947,8 @@ public struct RingsFoldersEditorView: View {
                                     iconSize: v.rounded(),
                                     radius: ring.radiusOverride,
                                     spacing: ring.minimumItemSpacingOverride,
-                                    startAngle: ring.startingAngleDegreesOverride
+                                    startAngle: ring.startingAngleDegreesOverride,
+                                    coalescing: true
                                 )
                             }
                         ),
@@ -735,7 +986,8 @@ public struct RingsFoldersEditorView: View {
                                     iconSize: ring.iconSizeOverride,
                                     radius: v.rounded(),
                                     spacing: ring.minimumItemSpacingOverride,
-                                    startAngle: ring.startingAngleDegreesOverride
+                                    startAngle: ring.startingAngleDegreesOverride,
+                                    coalescing: true
                                 )
                             }
                         ),
@@ -765,7 +1017,7 @@ public struct RingsFoldersEditorView: View {
                 if let angleVal = ring.startingAngleDegreesOverride {
                     Slider(
                         value: Binding(
-                            get: { angleVal },
+                            get: { AppearanceConfiguration.normalizedSliderAngle(angleVal) },
                             set: { v in
                                 model.updateRingOverrides(
                                     ringID: ring.id,
@@ -773,13 +1025,14 @@ public struct RingsFoldersEditorView: View {
                                     iconSize: ring.iconSizeOverride,
                                     radius: ring.radiusOverride,
                                     spacing: ring.minimumItemSpacingOverride,
-                                    startAngle: v.rounded()
+                                    startAngle: v.rounded(),
+                                    coalescing: true
                                 )
                             }
                         ),
                         in: -180...180
                     )
-                    Text("\(Int(angleVal))°").font(.caption.monospacedDigit()).frame(width: 42, alignment: .trailing)
+                    Text("\(Int(AppearanceConfiguration.normalizedSliderAngle(angleVal)))°").font(.caption.monospacedDigit()).frame(width: 42, alignment: .trailing)
                 } else {
                     Text("Auto (\(Int(model.configuration.appearance.startingAngleDegrees))°)").font(.caption).foregroundStyle(.secondary)
                 }
@@ -874,6 +1127,13 @@ public struct RingsFoldersEditorView: View {
     }
 
     private func handleDropOntoFolder(providers: [NSItemProvider], targetPageID: UUID) -> Bool {
+        if let dragged = viewState.draggingItemID {
+            viewState.endDrag()
+            withAnimation(reorderAnimation) {
+                model.moveItem(itemID: dragged, intoFolderPage: targetPageID)
+            }
+            return true
+        }
         guard let provider = providers.first, provider.canLoadObject(ofClass: NSString.self) else { return false }
         _ = provider.loadObject(ofClass: NSString.self) { object, _ in
             guard let ns = object as? NSString, let itemID = UUID(uuidString: ns as String) else { return }

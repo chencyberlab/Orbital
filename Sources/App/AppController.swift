@@ -17,16 +17,26 @@ public final class AppController: NSObject, NSApplicationDelegate {
     private var settingsWindowController: SettingsWindowController!
     private var statusBarController: StatusBarController!
     private var signalSources: [DispatchSourceSignal] = []
+    private var activationObserver: NSObjectProtocol?
+    private let configDirectory: URL?
 
-    public override init() {
+    /// - Parameter configDirectory: Directory already resolved (and locked) by `main.swift`; `nil` resolves it here.
+    public init(configDirectory: URL? = nil) {
+        self.configDirectory = configDirectory
         super.init()
     }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         // Ensure Orbital remains a menu bar accessory app with no Dock icon or Cmd-Tab entry.
         NSApp.setActivationPolicy(.accessory)
+        // Standard key equivalents (copy/paste/undo/close) are routed through the main menu.
+        NSApp.mainMenu = MainMenuBuilder.makeMainMenu(
+            target: self,
+            aboutAction: #selector(handleAboutMenuItem),
+            settingsAction: #selector(handleSettingsMenuItem)
+        )
 
-        configStore = ConfigurationStore()
+        configStore = ConfigurationStore(configDirectory: configDirectory)
         let loadReport = configStore.load()
 
         applicationService = ApplicationService()
@@ -56,12 +66,17 @@ public final class AppController: NSObject, NSApplicationDelegate {
         statusBarController = StatusBarController()
 
         wireCallbacks()
+        observeDuplicateLaunches()
         registerInitialHotkey()
         installTerminationSignalHandlers()
         statusBarController.refreshMenuState()
 
         if loadReport.recoveredFromCorruption {
             presentCorruptionRecoveryNotice(loadReport)
+        } else if !loadReport.repairNotes.isEmpty {
+            presentRepairNotice(loadReport)
+        } else if loadReport.createdDefault {
+            presentWelcome()
         }
     }
 
@@ -81,10 +96,22 @@ public final class AppController: NSObject, NSApplicationDelegate {
         return true
     }
 
+    // MARK: - Main Menu Actions
+
+    @objc private func handleAboutMenuItem() {
+        settingsWindowController?.show(section: .about)
+    }
+
+    @objc private func handleSettingsMenuItem() {
+        settingsWindowController?.show(section: .general)
+    }
+
     // MARK: - Wiring
 
     private func wireCallbacks() {
         hotkeyManager.onHotKeyPressed = { [weak self] in
+            // Make sure edits still being coalesced (e.g. a slider just released) are visible in the launcher.
+            self?.appModel.flushPendingChanges()
             self?.launcherController.toggle()
         }
 
@@ -93,19 +120,27 @@ public final class AppController: NSObject, NSApplicationDelegate {
             self?.statusBarController.refreshMenuState()
         }
 
-        launcherController.onRequestOpenSettings = { [weak self] in
-            self?.settingsWindowController.show(section: .ringsAndFolders)
+        launcherController.onRequestOpenSettings = { [weak self] pageID in
+            guard let self else { return }
+            if let pageID, FolderNavigator.findPage(id: pageID, in: self.appModel.configuration.root) != nil {
+                self.appModel.selectedPageID = pageID
+            }
+            self.settingsWindowController.show(section: .ringsAndFolders)
         }
 
-        statusBarController.currentShortcutProvider = { [weak self] in
-            self?.appModel.configuration.hotkey ?? .defaultHotkey
+        statusBarController.hotkeyStatusProvider = { [weak self] in
+            self?.hotkeyManager.status ?? .unregistered
         }
         statusBarController.loginItemStateProvider = { [weak self] in
             self?.appModel.refreshLoginItemState()
             return self?.appModel.loginItemState ?? .disabled
         }
         statusBarController.onOpenOrbital = { [weak self] in
+            self?.appModel.flushPendingChanges()
             self?.launcherController.open()
+        }
+        statusBarController.onFixShortcut = { [weak self] in
+            self?.settingsWindowController.show(section: .shortcut)
         }
         statusBarController.onManageRingsAndFolders = { [weak self] in
             self?.settingsWindowController.show(section: .ringsAndFolders)
@@ -125,6 +160,20 @@ public final class AppController: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// A second launch against the same configuration exits immediately and posts this notification,
+    /// so launching Orbital again still opens the launcher (like re-opening the app from Finder).
+    private func observeDuplicateLaunches() {
+        activationObserver = DistributedNotificationCenter.default().addObserver(
+            forName: SingleInstanceLock.activateRunningInstanceNotification,
+            object: configStore.configDirectory.standardizedFileURL.path,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.launcherController.open()
+            }
+        }
+    }
+
     private func registerInitialHotkey() {
         let initial = appModel.configuration.hotkey
         let result = hotkeyManager.register(initial)
@@ -135,11 +184,65 @@ public final class AppController: NSObject, NSApplicationDelegate {
 
     private func presentCorruptionRecoveryNotice(_ report: ConfigurationLoadReport) {
         let backupInfo = report.corruptedBackupPath.map { "\n\nPreserved original file:\n\($0)" } ?? ""
-        NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Orbital Configuration Was Recovered"
-        alert.informativeText = "Your previous configuration file could not be read and was backed up safely. Starter defaults have been loaded.\(backupInfo)"
+        if report.savedByNewerVersion {
+            alert.messageText = "Configuration Is From a Newer Version of Orbital"
+            alert.informativeText = "Your configuration was saved by a newer version of Orbital and can't be opened by this one. It was set aside unchanged, and starter defaults have been loaded. Update Orbital to use it again.\(backupInfo)"
+        } else {
+            alert.messageText = "Orbital Configuration Was Recovered"
+            alert.informativeText = "Your previous configuration file could not be read and was backed up safely. Starter defaults have been loaded.\(backupInfo)"
+        }
+        presentStartupAlert(alert)
+    }
+
+    private func presentRepairNotice(_ report: ConfigurationLoadReport) {
+        let maxListed = 6
+        var lines = report.repairNotes.prefix(maxListed).map { "• \($0)" }
+        if report.repairNotes.count > maxListed {
+            lines.append("• …and \(report.repairNotes.count - maxListed) more.")
+        }
+        let backupInfo = report.preRepairBackupPath.map { "\n\nOriginal file kept at:\n\($0)" } ?? ""
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Orbital Fixed Some Invalid Settings"
+        alert.informativeText = "Everything else in your configuration was kept.\n\n" + lines.joined(separator: "\n") + backupInfo
+        presentStartupAlert(alert)
+    }
+
+    /// First launch only: Orbital has no Dock icon or window, so explain where it lives and how to open it.
+    private func presentWelcome() {
+        let shortcutHint: String
+        if case .registered(let hotkey) = hotkeyManager.status {
+            shortcutHint = "Press \(hotkey.displayString) from any app to open it around your cursor."
+        } else {
+            shortcutHint = "Click the ring icon in the menu bar to open it, and set a shortcut in Settings."
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.icon = NSApp.applicationIconImage
+        alert.messageText = "Orbital Is Ready"
+        alert.informativeText = """
+        Orbital lives in your menu bar (look for the ring icon) and stays out of the Dock.
+
+        \(shortcutHint) Click an app, or just start typing to find one. Right-click an icon for more actions.
+        """
+        alert.addButton(withTitle: "Try It Now")
+        alert.addButton(withTitle: "Customize…")
+        alert.addButton(withTitle: "Later")
+        NSApp.activate()
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            launcherController.open()
+        case .alertSecondButtonReturn:
+            settingsWindowController.show(section: .ringsAndFolders)
+        default:
+            break
+        }
+    }
+
+    private func presentStartupAlert(_ alert: NSAlert) {
+        NSApp.activate()
         alert.addButton(withTitle: "Open Backup Settings…")
         alert.addButton(withTitle: "OK")
         if alert.runModal() == .alertFirstButtonReturn {
@@ -161,6 +264,7 @@ public final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func teardown() {
+        appModel?.finalizeEditingSession()
         hotkeyManager?.unregisterAll()
         launcherController?.teardown()
         settingsWindowController?.close()
@@ -169,5 +273,9 @@ public final class AppController: NSObject, NSApplicationDelegate {
             source.cancel()
         }
         signalSources.removeAll()
+        if let activationObserver {
+            DistributedNotificationCenter.default().removeObserver(activationObserver)
+            self.activationObserver = nil
+        }
     }
 }

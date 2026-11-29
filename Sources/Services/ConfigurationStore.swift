@@ -7,6 +7,19 @@ public struct ConfigurationLoadReport: Equatable, Sendable {
     public let corruptedBackupPath: String?
     public let errorMessage: String?
     public let createdDefault: Bool
+    /// Individual invalid values that were repaired in place (the file was otherwise kept).
+    public var repairNotes: [String] = []
+    /// Copy of the original file taken before repaired values were saved.
+    public var preRepairBackupPath: String?
+    /// The file was written by a newer Orbital version (unsupported schema), not damaged.
+    public var savedByNewerVersion = false
+}
+
+/// Result of importing a configuration backup.
+public struct ConfigurationImportResult: Equatable, Sendable {
+    public let configuration: OrbitalConfiguration
+    public let repairNotes: [String]
+    public let restoredIconFilenames: [String]
 }
 
 public enum ConfigurationStoreError: Error, LocalizedError {
@@ -105,14 +118,21 @@ public final class ConfigurationStore: @unchecked Sendable {
 
         do {
             let data = try Data(contentsOf: configFileURL)
-            let config = try decodeAndValidate(data: data)
-            return ConfigurationLoadReport(
+            let (config, repairNotes) = try decodeRepairAndValidate(data: data)
+            var report = ConfigurationLoadReport(
                 configuration: config,
                 recoveredFromCorruption: false,
                 corruptedBackupPath: nil,
                 errorMessage: nil,
                 createdDefault: false
             )
+            if !repairNotes.isEmpty {
+                // Keep the original next to the repaired file, then persist the repaired values.
+                report.preRepairBackupPath = copyConfigFile(prefix: "config.before-repair")
+                report.repairNotes = repairNotes
+                try? save(config)
+            }
+            return report
         } catch {
             let backupPath = preserveCorruptedConfigFile()
             let fallback = Self.makeStarterConfiguration()
@@ -121,22 +141,43 @@ public final class ConfigurationStore: @unchecked Sendable {
             } catch {
                 // Keep fallback in memory if write fails.
             }
-            return ConfigurationLoadReport(
+            var report = ConfigurationLoadReport(
                 configuration: fallback,
                 recoveredFromCorruption: true,
                 corruptedBackupPath: backupPath,
                 errorMessage: error.localizedDescription,
                 createdDefault: false
             )
+            if case ConfigurationValidationError.unsupportedSchemaVersion(let version) = error,
+               version > OrbitalConfiguration.currentSchemaVersion {
+                report.savedByNewerVersion = true
+            }
+            return report
         }
     }
 
+    /// Strict decode + validate: any invalid value is an error.
     public func decodeAndValidate(data: Data) throws -> OrbitalConfiguration {
         try ConfigurationValidator.validateRawDataSize(data)
         var config = try decoder.decode(OrbitalConfiguration.self, from: data)
         config = try migrateIfNeeded(config)
         try ConfigurationValidator.validate(config)
         return config
+    }
+
+    /// Decodes, repairs individually invalid values (see `ConfigurationRepair`), then validates.
+    /// Files from a newer schema version are rejected rather than "repaired".
+    public func decodeRepairAndValidate(
+        data: Data,
+        maxBytes: Int = ConfigurationValidator.maxImportBytes
+    ) throws -> (configuration: OrbitalConfiguration, repairNotes: [String]) {
+        try ConfigurationValidator.validateRawDataSize(data, maxBytes: maxBytes)
+        var config = try decoder.decode(OrbitalConfiguration.self, from: data)
+        config = try migrateIfNeeded(config)
+        try ConfigurationValidator.validateSchemaVersion(config)
+        let (repaired, notes) = ConfigurationRepair.repair(config)
+        try ConfigurationValidator.validate(repaired)
+        return (repaired, notes)
     }
 
     public func encode(_ configuration: OrbitalConfiguration) throws -> Data {
@@ -151,14 +192,66 @@ public final class ConfigurationStore: @unchecked Sendable {
         try atomicWrite(data: data, to: configFileURL)
     }
 
+    /// Upper bound for exported backups, which may embed custom folder icons alongside the configuration.
+    public static let maxExportBytes = 24 * 1024 * 1024 // 24 MB
+
+    /// Writes a backup: the configuration JSON plus an `embeddedIcons` map (filename → PNG data) for every
+    /// custom folder icon it references, so restoring on another Mac keeps those icons. Older Orbital builds
+    /// ignore the extra key.
     public func exportConfiguration(_ configuration: OrbitalConfiguration, to url: URL) throws {
-        let data = try encode(configuration)
+        try ConfigurationValidator.validate(configuration)
+        var icons: [String: Data] = [:]
+        for filename in configuration.root.referencedCustomIconFilenames {
+            if let iconURL = customIconURL(for: filename), let data = try? Data(contentsOf: iconURL) {
+                icons[filename] = data
+            }
+        }
+        let document = ExportDocument(configuration: configuration, embeddedIcons: icons.isEmpty ? nil : icons)
+        let data = try encoder.encode(document)
+        try ConfigurationValidator.validateRawDataSize(data, maxBytes: Self.maxExportBytes)
         try atomicWrite(data: data, to: url)
     }
 
     public func importConfiguration(from url: URL) throws -> OrbitalConfiguration {
+        try importConfigurationWithReport(from: url).configuration
+    }
+
+    /// Imports a backup: repairs individually invalid values, validates, then restores any embedded custom
+    /// folder icons that are referenced by the configuration and not already present locally.
+    public func importConfigurationWithReport(from url: URL) throws -> ConfigurationImportResult {
         let data = try Data(contentsOf: url)
-        return try decodeAndValidate(data: data)
+        let (config, notes) = try decodeRepairAndValidate(data: data, maxBytes: Self.maxExportBytes)
+        let restored = try restoreEmbeddedIcons(from: data, referencedBy: config)
+        return ConfigurationImportResult(configuration: config, repairNotes: notes, restoredIconFilenames: restored)
+    }
+
+    /// Deletes stored custom icon files by name (unsafe names are ignored).
+    public func removeCustomIcons(named filenames: Set<String>) {
+        for filename in filenames {
+            guard let url = customIconURL(for: filename) else { continue }
+            try? fileManager.removeItem(at: url)
+        }
+    }
+
+    private func restoreEmbeddedIcons(from data: Data, referencedBy config: OrbitalConfiguration) throws -> [String] {
+        guard let embedded = (try? decoder.decode(EmbeddedIconsDocument.self, from: data))?.embeddedIcons,
+              !embedded.isEmpty else {
+            return []
+        }
+        let referenced = config.root.referencedCustomIconFilenames
+        var restored: [String] = []
+        for (filename, rawData) in embedded.sorted(by: { $0.key < $1.key }) where referenced.contains(filename) {
+            guard let destination = customIconURL(for: filename),
+                  !fileManager.fileExists(atPath: destination.path),
+                  rawData.count <= Self.maxCustomIconBytes,
+                  let png = try? Self.normalizedIconPNGData(from: rawData) else {
+                continue
+            }
+            try ensureDirectoriesExist()
+            try atomicWrite(data: png, to: destination)
+            restored.append(filename)
+        }
+        return restored
     }
 
     /// Imports an untrusted image file, validates size and decodability, scales down to bounded 256×256 PNG,
@@ -166,6 +259,15 @@ public final class ConfigurationStore: @unchecked Sendable {
     public func importCustomIcon(from sourceURL: URL) throws -> String {
         try ensureDirectoriesExist()
         let rawData = try Data(contentsOf: sourceURL)
+        let pngData = try Self.normalizedIconPNGData(from: rawData)
+        let filename = "folder-\(UUID().uuidString.lowercased()).png"
+        let dest = iconsDirectoryURL.appendingPathComponent(filename, isDirectory: false)
+        try atomicWrite(data: pngData, to: dest)
+        return filename
+    }
+
+    /// Validates untrusted image bytes and re-encodes them as an aspect-fit 256×256 PNG.
+    static func normalizedIconPNGData(from rawData: Data) throws -> Data {
         if rawData.count > Self.maxCustomIconBytes {
             throw ConfigurationStoreError.iconTooLarge(bytes: rawData.count, maxBytes: Self.maxCustomIconBytes)
         }
@@ -214,11 +316,7 @@ public final class ConfigurationStore: @unchecked Sendable {
         guard let pngData = rep.representation(using: .png, properties: [:]) else {
             throw ConfigurationStoreError.invalidCustomIcon("Could not encode normalized PNG icon.")
         }
-
-        let filename = "folder-\(UUID().uuidString.lowercased()).png"
-        let dest = iconsDirectoryURL.appendingPathComponent(filename, isDirectory: false)
-        try atomicWrite(data: pngData, to: dest)
-        return filename
+        return pngData
     }
 
     public func customIconURL(for filename: String) -> URL? {
@@ -305,11 +403,7 @@ public final class ConfigurationStore: @unchecked Sendable {
     }
 
     private func preserveCorruptedConfigFile() -> String? {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withFullDate, .withTime, .withDashSeparatorInDate]
-        let stamp = formatter.string(from: Date()).replacingOccurrences(of: ":", with: "")
-        let backupName = "config.corrupted-\(stamp)-\(UUID().uuidString.prefix(6)).json"
-        let backupURL = configDirectory.appendingPathComponent(backupName, isDirectory: false)
+        let backupURL = timestampedBackupURL(prefix: "config.corrupted")
         do {
             try fileManager.moveItem(at: configFileURL, to: backupURL)
             return backupURL.path
@@ -317,4 +411,42 @@ public final class ConfigurationStore: @unchecked Sendable {
             return nil
         }
     }
+
+    private func copyConfigFile(prefix: String) -> String? {
+        let backupURL = timestampedBackupURL(prefix: prefix)
+        do {
+            try fileManager.copyItem(at: configFileURL, to: backupURL)
+            return backupURL.path
+        } catch {
+            return nil
+        }
+    }
+
+    private func timestampedBackupURL(prefix: String) -> URL {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withFullDate, .withTime, .withDashSeparatorInDate]
+        let stamp = formatter.string(from: Date()).replacingOccurrences(of: ":", with: "")
+        let backupName = "\(prefix)-\(stamp)-\(UUID().uuidString.prefix(6)).json"
+        return configDirectory.appendingPathComponent(backupName, isDirectory: false)
+    }
+}
+
+/// Backup file layout: the configuration's own top-level keys plus an optional `embeddedIcons` map.
+private struct ExportDocument: Encodable {
+    let configuration: OrbitalConfiguration
+    let embeddedIcons: [String: Data]?
+
+    private enum ExtraKeys: String, CodingKey {
+        case embeddedIcons
+    }
+
+    func encode(to encoder: Encoder) throws {
+        try configuration.encode(to: encoder)
+        var container = encoder.container(keyedBy: ExtraKeys.self)
+        try container.encodeIfPresent(embeddedIcons, forKey: .embeddedIcons)
+    }
+}
+
+private struct EmbeddedIconsDocument: Decodable {
+    let embeddedIcons: [String: Data]?
 }

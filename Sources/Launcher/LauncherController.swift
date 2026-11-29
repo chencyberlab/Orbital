@@ -5,7 +5,8 @@ import Foundation
 /// smooth GPU animations, rapid-toggle cancellation, and safe application launching.
 @MainActor
 public final class LauncherController {
-    public var onRequestOpenSettings: (() -> Void)?
+    /// Opens Rings & Folders settings, selecting the given page when provided.
+    public var onRequestOpenSettings: ((UUID?) -> Void)?
 
     public private(set) var stateMachine = LauncherStateMachine()
     public private(set) var navigator: FolderNavigator
@@ -82,7 +83,9 @@ public final class LauncherController {
                 showTooltips: configuration.behavior.showTooltips,
                 isAtRoot: navigator.isAtRoot,
                 iconCache: iconCache,
-                applicationService: applicationService
+                applicationService: applicationService,
+                magneticSelection: configuration.behavior.magneticSelection,
+                breadcrumbTitle: breadcrumbTitle()
             )
             windowController.radialView.prepareForEntrance(motion: motion)
             windowController.presentPanel(
@@ -183,7 +186,9 @@ public final class LauncherController {
             direction: direction,
             motion: motion,
             iconCache: iconCache,
-            applicationService: applicationService
+            applicationService: applicationService,
+            magneticSelection: configuration.behavior.magneticSelection,
+            breadcrumbTitle: breadcrumbTitle()
         ) { [weak self] in
             self?.stateMachine.completeFolderTransition(token: token)
         }
@@ -192,12 +197,13 @@ public final class LauncherController {
     private func launchApplication(_ reference: ApplicationReference) {
         let resolution = applicationService.resolve(reference)
         guard resolution.isAvailable else {
+            let pageContainingItem = navigator.currentPageID
             stateMachine.forceHide()
             windowController.finishHidingPanel(reason: .systemEvent)
             if configuration.behavior.resetToRootOnDismiss {
                 navigator.resetToRoot(rootID: configuration.root.id)
             }
-            presentMissingApplicationAlert(reference: reference, resolution: resolution)
+            presentMissingApplicationAlert(reference: reference, resolution: resolution, pageID: pageContainingItem)
             return
         }
 
@@ -211,7 +217,7 @@ public final class LauncherController {
         dismiss(reason: .launchedApplication)
     }
 
-    private func presentMissingApplicationAlert(reference: ApplicationReference, resolution: ApplicationResolution) {
+    private func presentMissingApplicationAlert(reference: ApplicationReference, resolution: ApplicationResolution, pageID: UUID) {
         let reason: String
         if case .missing(let msg) = resolution {
             reason = msg
@@ -219,7 +225,7 @@ public final class LauncherController {
             reason = "The application could not be found."
         }
 
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "“\(reference.name)” Could Not Be Found"
@@ -227,12 +233,12 @@ public final class LauncherController {
         alert.addButton(withTitle: "Open Settings…")
         alert.addButton(withTitle: "OK")
         if alert.runModal() == .alertFirstButtonReturn {
-            onRequestOpenSettings?()
+            onRequestOpenSettings?(pageID)
         }
     }
 
     private func presentLaunchErrorAlert(error: ApplicationLaunchError) {
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Could Not Open Application"
@@ -264,8 +270,14 @@ public final class LauncherController {
             self?.handleCenterControlActivated()
         }
         windowController.radialView.onRequestEditSettings = { [weak self] in
-            self?.dismiss(reason: .systemEvent)
-            self?.onRequestOpenSettings?()
+            guard let self else { return }
+            let pageID = self.navigator.currentPageID
+            self.dismiss(reason: .systemEvent)
+            self.onRequestOpenSettings?(pageID)
+        }
+        windowController.radialView.contextMenuProvider = { [weak self] item in
+            guard let self, self.stateMachine.allowsItemActivation else { return nil }
+            return self.makeContextMenu(for: item)
         }
     }
 
@@ -316,7 +328,110 @@ public final class LauncherController {
             showTooltips: configuration.behavior.showTooltips,
             isAtRoot: navigator.isAtRoot,
             iconCache: iconCache,
-            applicationService: applicationService
+            applicationService: applicationService,
+            magneticSelection: configuration.behavior.magneticSelection,
+            breadcrumbTitle: breadcrumbTitle()
         )
+    }
+
+    /// Folder path below Root, e.g. "Work › Design"; nil at Root.
+    private func breadcrumbTitle() -> String? {
+        let names = navigator.breadcrumbs(in: configuration.root).dropFirst().map(\.name)
+        return names.isEmpty ? nil : names.joined(separator: " › ")
+    }
+
+    // MARK: - Context Menu
+
+    /// Builds the right-click menu for an item (internal for tests; the launcher only shows it while interactive).
+    func makeContextMenu(for item: OrbitalItem) -> NSMenu? {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let pageID = navigator.currentPageID
+
+        switch item.kind {
+        case .folder(let folderPage):
+            menu.addItem(ActionMenuItem(title: "Open Folder", symbolName: "folder") { [weak self] in
+                self?.handleItemActivated(item)
+            })
+            menu.addItem(.separator())
+            menu.addItem(ActionMenuItem(title: "Edit “\(folderPage.name)” in Settings…", symbolName: "slider.horizontal.3") { [weak self] in
+                self?.dismiss(reason: .systemEvent)
+                self?.onRequestOpenSettings?(folderPage.id)
+            })
+
+        case .application(let reference):
+            let resolution = applicationService.resolve(reference)
+            guard let url = resolution.resolvedURL else {
+                menu.addItem(ActionMenuItem(title: "Repair “\(reference.name)” in Settings…", symbolName: "wrench.and.screwdriver") { [weak self] in
+                    self?.dismiss(reason: .systemEvent)
+                    self?.onRequestOpenSettings?(pageID)
+                })
+                return menu
+            }
+            let running = Self.runningApplications(matching: reference, resolvedURL: url)
+
+            menu.addItem(ActionMenuItem(title: running.isEmpty ? "Open" : "Switch To", symbolName: "arrow.up.forward.app") { [weak self] in
+                self?.handleItemActivated(item)
+            })
+            menu.addItem(ActionMenuItem(title: "Show in Finder", symbolName: "folder") { [weak self] in
+                self?.dismiss(reason: .launchedApplication)
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            })
+            if !running.isEmpty {
+                menu.addItem(.separator())
+                let pids = Set(running.map(\.processIdentifier))
+                menu.addItem(ActionMenuItem(title: "Hide", symbolName: "eye.slash") { [weak self] in
+                    running.forEach { $0.hide() }
+                    self?.windowController.clearSavedPreviousApp(ifProcessIdentifierIn: pids)
+                    self?.dismiss(reason: .escape)
+                })
+                menu.addItem(ActionMenuItem(title: "Quit", symbolName: "xmark.circle") { [weak self] in
+                    running.forEach { $0.terminate() }
+                    self?.windowController.clearSavedPreviousApp(ifProcessIdentifierIn: pids)
+                    self?.dismiss(reason: .escape)
+                })
+            }
+            menu.addItem(.separator())
+            menu.addItem(ActionMenuItem(title: "Edit in Settings…", symbolName: "slider.horizontal.3") { [weak self] in
+                self?.dismiss(reason: .systemEvent)
+                self?.onRequestOpenSettings?(pageID)
+            })
+        }
+        return menu
+    }
+
+    private static func runningApplications(matching reference: ApplicationReference, resolvedURL: URL) -> [NSRunningApplication] {
+        let resolvedPath = resolvedURL.standardizedFileURL.path
+        return NSWorkspace.shared.runningApplications.filter { app in
+            guard !app.isTerminated else { return false }
+            if let bundleID = reference.bundleIdentifier, !bundleID.isEmpty, app.bundleIdentifier == bundleID {
+                return true
+            }
+            return app.bundleURL?.standardizedFileURL.path == resolvedPath
+        }
+    }
+}
+
+/// Menu item that runs a closure (the item is its own target; the menu retains it while shown).
+@MainActor
+final class ActionMenuItem: NSMenuItem {
+    private let handler: () -> Void
+
+    init(title: String, symbolName: String? = nil, handler: @escaping () -> Void) {
+        self.handler = handler
+        super.init(title: title, action: #selector(performHandler), keyEquivalent: "")
+        target = self
+        if let symbolName {
+            image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)
+        }
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    @objc private func performHandler() {
+        handler()
     }
 }

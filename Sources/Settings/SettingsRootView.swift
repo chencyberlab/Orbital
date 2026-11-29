@@ -88,12 +88,17 @@ public struct SettingsRootView: View {
                 Text(model.loginItemState.statusDescription)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if model.loginItemState == .requiresApproval {
+                    Button("Open Login Items Settings…") {
+                        model.loginItemService.openSystemSettingsLoginItems()
+                    }
+                }
             }
 
             Section("Launcher Behaviour") {
                 Picker("Opening Position", selection: Binding(
                     get: { model.configuration.behavior.openingPosition },
-                    set: { newVal in model.mutateConfiguration { $0.behavior.openingPosition = newVal } }
+                    set: { newVal in model.mutateConfiguration(actionName: "Change Behavior") { $0.behavior.openingPosition = newVal } }
                 )) {
                     ForEach(OpeningPosition.allCases, id: \.self) { mode in
                         Text(mode.displayName).tag(mode)
@@ -101,15 +106,32 @@ public struct SettingsRootView: View {
                 }
                 .pickerStyle(.radioGroup)
 
+                Toggle(isOn: Binding(
+                    get: { model.configuration.behavior.magneticSelection },
+                    set: { newVal in model.mutateConfiguration(actionName: "Change Behavior") { $0.behavior.magneticSelection = newVal } }
+                )) {
+                    Text("Select the nearest icon")
+                    Text("Anywhere on the ring highlights the closest icon, so there are no dead zones between icons.")
+                }
+
                 Toggle("Reset to Root page after closing", isOn: Binding(
                     get: { model.configuration.behavior.resetToRootOnDismiss },
-                    set: { newVal in model.mutateConfiguration { $0.behavior.resetToRootOnDismiss = newVal } }
+                    set: { newVal in model.mutateConfiguration(actionName: "Change Behavior") { $0.behavior.resetToRootOnDismiss = newVal } }
                 ))
 
                 Toggle("Show application name tooltips on hover", isOn: Binding(
                     get: { model.configuration.behavior.showTooltips },
-                    set: { newVal in model.mutateConfiguration { $0.behavior.showTooltips = newVal } }
+                    set: { newVal in model.mutateConfiguration(actionName: "Change Behavior") { $0.behavior.showTooltips = newVal } }
                 ))
+            }
+
+            Section("Using the Launcher") {
+                keyHint("Type", "Search this page — the best match is selected")
+                keyHint("← → ↑ ↓  ⇥", "Move the selection")
+                keyHint("↩  Space", "Open the selected app or folder")
+                keyHint("⌫", "Edit the search, or go back to the parent folder")
+                keyHint("⎋", "Clear the search, or close Orbital")
+                keyHint("Right-click", "Show in Finder, Hide, Quit, or edit in Settings")
             }
 
             Section("Storage") {
@@ -133,6 +155,22 @@ public struct SettingsRootView: View {
         }
     }
 
+    private func keyHint(_ keys: String, _ meaning: String) -> some View {
+        HStack(spacing: 12) {
+            Text(keys)
+                .font(.callout.monospaced().weight(.medium))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.secondary.opacity(0.12))
+                .clipShape(RoundedRectangle(cornerRadius: 5))
+                .frame(width: 120, alignment: .leading)
+            Text(meaning)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+        }
+    }
+
     // MARK: - Shortcut
 
     private var shortcutSection: some View {
@@ -150,51 +188,42 @@ public struct SettingsRootView: View {
 
     // MARK: - Appearance
 
+    private var appearance: AppearanceConfiguration { model.configuration.appearance }
+
     private var appearanceSection: some View {
+        HStack(spacing: 0) {
+            appearanceForm
+                .frame(minWidth: 440)
+
+            Divider()
+
+            RingLivePreviewView(
+                model: model,
+                page: model.configuration.root,
+                canNavigateBack: false,
+                onNavigateIntoFolder: { _ in },
+                onNavigateBack: {}
+            )
+            .padding(14)
+            .frame(minWidth: 280, idealWidth: 330, maxWidth: 380)
+        }
+    }
+
+    private var appearanceForm: some View {
         Form {
-            Section("Geometry & Layout") {
-                sliderRow(
-                    title: "Icon Size",
-                    value: Binding(
-                        get: { model.configuration.appearance.iconSize },
-                        set: { v in model.mutateConfiguration { $0.appearance.iconSize = v.rounded() } }
-                    ),
-                    range: AppearanceConfiguration.iconSizeRange,
-                    unit: "pt"
-                )
-                sliderRow(
-                    title: "Minimum Item Spacing",
-                    value: Binding(
-                        get: { model.configuration.appearance.minimumItemSpacing },
-                        set: { v in model.mutateConfiguration { $0.appearance.minimumItemSpacing = v.rounded() } }
-                    ),
-                    range: AppearanceConfiguration.minimumItemSpacingRange,
-                    unit: "pt"
-                )
-                sliderRow(
-                    title: "Ring Spacing",
-                    value: Binding(
-                        get: { model.configuration.appearance.ringSpacing },
-                        set: { v in model.mutateConfiguration { $0.appearance.ringSpacing = v.rounded() } }
-                    ),
-                    range: AppearanceConfiguration.ringSpacingRange,
-                    unit: "pt"
-                )
-                sliderRow(
-                    title: "Starting Angle (0° = Top)",
-                    value: Binding(
-                        get: { model.configuration.appearance.startingAngleDegrees },
-                        set: { v in model.mutateConfiguration { $0.appearance.startingAngleDegrees = v.rounded() } }
-                    ),
-                    range: -180...180,
-                    unit: "°"
-                )
+            Section("Presets") {
+                HStack(spacing: 10) {
+                    ForEach(LayoutPreset.allCases) { preset in
+                        presetButton(preset)
+                    }
+                }
+                .padding(.vertical, 2)
             }
 
-            Section("Surface & Theme") {
-                Picker("Appearance", selection: Binding(
-                    get: { model.configuration.appearance.theme },
-                    set: { v in model.mutateConfiguration { $0.appearance.theme = v } }
+            Section("Style") {
+                Picker("Theme", selection: Binding(
+                    get: { appearance.theme },
+                    set: { v in model.mutateConfiguration(actionName: "Change Appearance") { $0.appearance.theme = v } }
                 )) {
                     ForEach(ThemeMode.allCases, id: \.self) { mode in
                         Text(mode.displayName).tag(mode)
@@ -202,62 +231,198 @@ public struct SettingsRootView: View {
                 }
                 .pickerStyle(.segmented)
 
+                Picker("Background", selection: Binding(
+                    get: { appearance.backdropStyle },
+                    set: { v in model.mutateConfiguration(actionName: "Change Background") { $0.appearance.backdropStyle = v } }
+                )) {
+                    ForEach(BackdropStyle.allCases, id: \.self) { style in
+                        Text(style.displayName).tag(style)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                accentPicker
+
                 HStack {
-                    Text("Backdrop Opacity")
+                    Text("Background Opacity")
                     Slider(
                         value: Binding(
-                            get: { model.configuration.appearance.opacity },
-                            set: { v in model.mutateConfiguration { $0.appearance.opacity = (v * 100).rounded() / 100 } }
+                            get: { appearance.opacity },
+                            set: { v in model.mutateConfiguration(actionName: "Change Appearance", coalescing: true) { $0.appearance.opacity = (v * 100).rounded() / 100 } }
                         ),
                         in: AppearanceConfiguration.opacityRange
                     )
-                    Text("\(Int((model.configuration.appearance.opacity * 100).rounded()))%")
+                    Text("\(Int((appearance.opacity * 100).rounded()))%")
                         .font(.callout.monospacedDigit())
                         .frame(width: 44, alignment: .trailing)
                 }
+                .disabled(appearance.backdropStyle == .solid)
 
+                Toggle("Show ring guides", isOn: Binding(
+                    get: { appearance.showRingGuides },
+                    set: { v in model.mutateConfiguration(actionName: "Change Appearance") { $0.appearance.showRingGuides = v } }
+                ))
+                Toggle("Show running-app indicators", isOn: Binding(
+                    get: { appearance.showRunningIndicators },
+                    set: { v in model.mutateConfiguration(actionName: "Change Appearance") { $0.appearance.showRunningIndicators = v } }
+                ))
+            }
+
+            Section("Geometry & Layout") {
+                sliderRow(
+                    title: "Icon Size",
+                    value: Binding(
+                        get: { appearance.iconSize },
+                        set: { v in model.mutateConfiguration(actionName: "Change Appearance", coalescing: true) { $0.appearance.iconSize = v.rounded() } }
+                    ),
+                    range: AppearanceConfiguration.iconSizeRange,
+                    unit: "pt"
+                )
+                sliderRow(
+                    title: "Minimum Item Spacing",
+                    value: Binding(
+                        get: { appearance.minimumItemSpacing },
+                        set: { v in model.mutateConfiguration(actionName: "Change Appearance", coalescing: true) { $0.appearance.minimumItemSpacing = v.rounded() } }
+                    ),
+                    range: AppearanceConfiguration.minimumItemSpacingRange,
+                    unit: "pt"
+                )
+                sliderRow(
+                    title: "Ring Spacing",
+                    value: Binding(
+                        get: { appearance.ringSpacing },
+                        set: { v in model.mutateConfiguration(actionName: "Change Appearance", coalescing: true) { $0.appearance.ringSpacing = v.rounded() } }
+                    ),
+                    range: AppearanceConfiguration.ringSpacingRange,
+                    unit: "pt"
+                )
+                sliderRow(
+                    title: "Starting Angle (0° = Top)",
+                    value: Binding(
+                        get: { AppearanceConfiguration.normalizedSliderAngle(appearance.startingAngleDegrees) },
+                        set: { v in model.mutateConfiguration(actionName: "Change Appearance", coalescing: true) { $0.appearance.startingAngleDegrees = v.rounded() } }
+                    ),
+                    range: -180...180,
+                    unit: "°"
+                )
                 HStack {
                     Text("Hover Scale")
                     Slider(
                         value: Binding(
-                            get: { model.configuration.appearance.hoverScale },
-                            set: { v in model.mutateConfiguration { $0.appearance.hoverScale = (v * 100).rounded() / 100 } }
+                            get: { appearance.hoverScale },
+                            set: { v in model.mutateConfiguration(actionName: "Change Appearance", coalescing: true) { $0.appearance.hoverScale = (v * 100).rounded() / 100 } }
                         ),
                         in: AppearanceConfiguration.hoverScaleRange
                     )
-                    Text(String(format: "%.2fx", model.configuration.appearance.hoverScale))
+                    Text(String(format: "%.2fx", appearance.hoverScale))
                         .font(.callout.monospacedDigit())
-                        .frame(width: 48, alignment: .trailing)
+                        .frame(width: 52, alignment: .trailing)
                 }
             }
 
             Section("Motion & Accessibility") {
                 Toggle("Enable Animations", isOn: Binding(
-                    get: { model.configuration.appearance.animationsEnabled },
-                    set: { v in model.mutateConfiguration { $0.appearance.animationsEnabled = v } }
+                    get: { appearance.animationsEnabled },
+                    set: { v in model.mutateConfiguration(actionName: "Change Appearance") { $0.appearance.animationsEnabled = v } }
                 ))
 
+                Picker("Opening Animation", selection: Binding(
+                    get: { appearance.entranceStyle },
+                    set: { v in model.mutateConfiguration(actionName: "Change Appearance") { $0.appearance.entranceStyle = v } }
+                )) {
+                    ForEach(EntranceStyle.allCases, id: \.self) { style in
+                        Text(style.displayName).tag(style)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .disabled(AccessibilitySupport.effectiveMotionStyle(for: appearance) != .full)
+
                 Toggle("Reduce Motion (subtle crossfades)", isOn: Binding(
-                    get: { model.configuration.appearance.reduceMotion },
-                    set: { v in model.mutateConfiguration { $0.appearance.reduceMotion = v } }
+                    get: { appearance.reduceMotion },
+                    set: { v in model.mutateConfiguration(actionName: "Change Appearance") { $0.appearance.reduceMotion = v } }
                 ))
-                .disabled(!model.configuration.appearance.animationsEnabled)
+                .disabled(!appearance.animationsEnabled)
 
                 LabeledContent("macOS Reduce Motion") {
                     Text(AccessibilitySupport.systemReduceMotion ? "On" : "Off")
                         .foregroundStyle(.secondary)
                 }
                 LabeledContent("macOS Reduce Transparency") {
-                    Text(AccessibilitySupport.systemReduceTransparency ? "On" : "Off")
+                    Text(AccessibilitySupport.systemReduceTransparency ? "On (Solid background is used)" : "Off")
                         .foregroundStyle(.secondary)
                 }
 
                 Button("Reset Appearance Defaults") {
-                    model.mutateConfiguration { $0.appearance = .default }
+                    model.mutateConfiguration(actionName: "Reset Appearance") { $0.appearance = .default }
                 }
             }
         }
         .formStyle(.grouped)
+    }
+
+    private func presetButton(_ preset: LayoutPreset) -> some View {
+        let isCurrent = preset.matches(appearance)
+        return Button {
+            model.applyLayoutPreset(preset)
+        } label: {
+            VStack(spacing: 6) {
+                Image(systemName: preset.symbolName)
+                    .font(.system(size: 20, weight: .regular))
+                Text(preset.displayName)
+                    .font(.caption.weight(.medium))
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(isCurrent ? appearance.accent.swiftUIColor.opacity(0.16) : Color.secondary.opacity(0.07))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(isCurrent ? appearance.accent.swiftUIColor : Color.secondary.opacity(0.2), lineWidth: isCurrent ? 1.5 : 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Apply the \(preset.displayName) icon size and spacing")
+        .accessibilityAddTraits(isCurrent ? .isSelected : [])
+    }
+
+    private var accentPicker: some View {
+        LabeledContent("Accent Colour") {
+            HStack(spacing: 6) {
+                ForEach(LauncherAccent.allCases, id: \.self) { accent in
+                    let isSelected = appearance.accent == accent
+                    Button {
+                        model.mutateConfiguration(actionName: "Change Accent Colour") { $0.appearance.accent = accent }
+                    } label: {
+                        ZStack {
+                            if accent == .system {
+                                Circle()
+                                    .fill(AngularGradient(
+                                        colors: [.red, .orange, .yellow, .green, .blue, .purple, .pink, .red],
+                                        center: .center
+                                    ))
+                                    .frame(width: 18, height: 18)
+                            } else {
+                                Circle()
+                                    .fill(accent.swiftUIColor)
+                                    .frame(width: 18, height: 18)
+                            }
+                            Circle()
+                                .stroke(Color.primary.opacity(isSelected ? 0.85 : 0), lineWidth: 2)
+                                .frame(width: 24, height: 24)
+                        }
+                        .frame(width: 26, height: 26)
+                        .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(accent.displayName)
+                    .accessibilityLabel(accent.displayName)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+        }
     }
 
     // MARK: - Backup
@@ -266,10 +431,29 @@ public struct SettingsRootView: View {
         Form {
             if model.loadReport.recoveredFromCorruption {
                 Section("Configuration Recovery Notice") {
-                    Label("A corrupted configuration file was detected on startup and preserved for recovery.", systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
+                    Label(
+                        model.loadReport.savedByNewerVersion
+                            ? "The configuration on disk was saved by a newer version of Orbital. It was set aside unchanged."
+                            : "A corrupted configuration file was detected on startup and preserved for recovery.",
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                    .foregroundStyle(.orange)
                     if let backupPath = model.loadReport.corruptedBackupPath {
                         Text("Preserved original: \(backupPath)")
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                    }
+                }
+            } else if !model.loadReport.repairNotes.isEmpty {
+                Section("Repaired Settings") {
+                    Label("Some invalid values were fixed on startup; everything else was kept.", systemImage: "wrench.and.screwdriver.fill")
+                        .foregroundStyle(.orange)
+                    ForEach(Array(model.loadReport.repairNotes.enumerated()), id: \.offset) { _, note in
+                        Text(note)
+                            .font(.caption)
+                    }
+                    if let backupPath = model.loadReport.preRepairBackupPath {
+                        Text("Original file kept at: \(backupPath)")
                             .font(.caption.monospaced())
                             .textSelection(.enabled)
                     }

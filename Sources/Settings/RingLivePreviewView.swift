@@ -88,6 +88,10 @@ public struct RingLivePreviewView: View {
                         DonutRingShape(holeRadius: holeRadius)
                             .fill(discFillColor, style: FillStyle(eoFill: true))
                             .overlay(
+                                DonutRingShape(holeRadius: holeRadius)
+                                    .fill(tintOverlayColor, style: FillStyle(eoFill: true))
+                            )
+                            .overlay(
                                 Circle()
                                     .stroke(discStrokeColor, lineWidth: 1)
                             )
@@ -100,10 +104,12 @@ public struct RingLivePreviewView: View {
                             .frame(width: layout.outerDiscRadius * 2, height: layout.outerDiscRadius * 2)
 
                         // Concentric ring guide circles
-                        ForEach(layout.rings) { ring in
-                            Circle()
-                                .stroke(discStrokeColor.opacity(0.65), lineWidth: 1)
-                                .frame(width: ring.radius * 2, height: ring.radius * 2)
+                        if model.configuration.appearance.showRingGuides {
+                            ForEach(layout.rings) { ring in
+                                Circle()
+                                    .stroke(discStrokeColor.opacity(0.65), lineWidth: 1)
+                                    .frame(width: ring.radius * 2, height: ring.radius * 2)
+                            }
                         }
 
                         // Center back button (shown only inside virtual folders; Root keeps an open center hole)
@@ -134,7 +140,8 @@ public struct RingLivePreviewView: View {
                                 let scale = (isHovered && motion == .full) ? CGFloat(model.configuration.appearance.hoverScale) : 1.0
                                 let icon = model.iconCache.icon(for: itemLayout.item)
                                 let isRunning: Bool = {
-                                    if case .application(let ref) = itemLayout.item.kind {
+                                    if model.configuration.appearance.showRunningIndicators,
+                                       case .application(let ref) = itemLayout.item.kind {
                                         return runningSnapshot.isRunning(ref)
                                     }
                                     return false
@@ -147,7 +154,10 @@ public struct RingLivePreviewView: View {
                                     ZStack {
                                         if isHovered {
                                             Circle()
-                                                .fill(isDarkPreview ? Color.white.opacity(0.18) : Color.black.opacity(0.10))
+                                                .fill(Color(nsColor: LauncherPalette.hoverFill(accent: accentNSColor, isDark: isDarkPreview)))
+                                                .overlay(
+                                                    Circle().stroke(Color(nsColor: LauncherPalette.hoverBorder(accent: accentNSColor, isDark: isDarkPreview)), lineWidth: 1)
+                                                )
                                                 .frame(width: itemLayout.hitFrame.width, height: itemLayout.hitFrame.height)
                                         }
                                         Image(nsImage: icon)
@@ -241,11 +251,27 @@ public struct RingLivePreviewView: View {
         isDarkPreview ? Color(white: 0.10) : Color(white: 0.90)
     }
 
+    private var accentNSColor: NSColor {
+        model.configuration.appearance.accent.nsColor
+    }
+
+    private var isSolidBackdrop: Bool {
+        AccessibilitySupport.systemReduceTransparency || model.configuration.appearance.backdropStyle == .solid
+    }
+
     private var discFillColor: Color {
-        let alpha = AccessibilitySupport.systemReduceTransparency ? 1.0 : model.configuration.appearance.opacity
+        if isSolidBackdrop {
+            return Color(nsColor: LauncherPalette.solidSurface(isDark: isDarkPreview))
+        }
+        let alpha = model.configuration.appearance.opacity
         return isDarkPreview
             ? Color(white: 0.18).opacity(alpha)
             : Color(white: 0.97).opacity(alpha)
+    }
+
+    private var tintOverlayColor: Color {
+        guard !isSolidBackdrop, model.configuration.appearance.backdropStyle == .tinted else { return .clear }
+        return Color(nsColor: LauncherPalette.tintOverlay(accent: accentNSColor, isDark: isDarkPreview))
     }
 
     private var discStrokeColor: Color {

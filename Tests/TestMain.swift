@@ -14,6 +14,9 @@ enum OrbitalTestEntry {
             runConfigurationStoreTests()
             runLauncherStateMachineTests()
             await runServicesIntegrationTests()
+            runLauncherInteractionTests()
+            await runSettingsModelTests()
+            await runPolishFeatureTests()
             TestRunner.shared.finishAndExit()
         }
 

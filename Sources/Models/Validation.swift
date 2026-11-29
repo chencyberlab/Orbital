@@ -56,19 +56,23 @@ public enum ConfigurationValidator {
     public static let maxTotalNodes = 2_000
     public static let radiusOverrideRange: ClosedRange<Double> = 30...1_200
 
-    public static func validateRawDataSize(_ data: Data) throws {
-        if data.count > maxImportBytes {
-            throw ConfigurationValidationError.fileTooLarge(bytes: data.count, maxBytes: maxImportBytes)
+    public static func validateRawDataSize(_ data: Data, maxBytes: Int = maxImportBytes) throws {
+        if data.count > maxBytes {
+            throw ConfigurationValidationError.fileTooLarge(bytes: data.count, maxBytes: maxBytes)
+        }
+    }
+
+    public static func validateSchemaVersion(_ config: OrbitalConfiguration) throws {
+        guard config.schemaVersion >= 1 && config.schemaVersion <= OrbitalConfiguration.currentSchemaVersion else {
+            throw ConfigurationValidationError.unsupportedSchemaVersion(config.schemaVersion)
         }
     }
 
     public static func validate(_ config: OrbitalConfiguration) throws {
-        guard config.schemaVersion >= 1 && config.schemaVersion <= OrbitalConfiguration.currentSchemaVersion else {
-            throw ConfigurationValidationError.unsupportedSchemaVersion(config.schemaVersion)
-        }
+        try validateSchemaVersion(config)
 
-        if !config.hotkey.isValid {
-            throw ConfigurationValidationError.invalidHotkey("Shortcut must include at least one modifier key and a non-modifier key")
+        if let reason = config.hotkey.validationFailureReason {
+            throw ConfigurationValidationError.invalidHotkey(reason)
         }
 
         let app = config.appearance
@@ -198,6 +202,158 @@ public enum ConfigurationValidator {
                     )
                 }
             }
+        }
+    }
+}
+
+/// Best-effort repair of individually invalid values in an otherwise readable configuration.
+///
+/// Without this, one out-of-range value (for example a hand-edited `hoverScale` of 1.25) caused the whole
+/// file to be treated as corrupted and replaced with starter defaults. Structural problems that cannot be
+/// repaired safely (nesting too deep, too many nodes, unsupported schema version) are left for
+/// `ConfigurationValidator` to reject.
+public enum ConfigurationRepair {
+    /// Returns the repaired configuration and one human-readable note per change. No notes means no changes.
+    public static func repair(_ config: OrbitalConfiguration) -> (configuration: OrbitalConfiguration, notes: [String]) {
+        var repaired = config
+        var notes: [String] = []
+
+        if let reason = repaired.hotkey.validationFailureReason {
+            notes.append("Shortcut \(repaired.hotkey.displayString) can't be used (\(reason)); restored \(HotkeyConfiguration.defaultHotkey.displayString).")
+            repaired.hotkey = .defaultHotkey
+        }
+
+        let defaults = AppearanceConfiguration.default
+        var appearance = repaired.appearance
+        appearance.iconSize = clamped("Icon size", appearance.iconSize, AppearanceConfiguration.iconSizeRange, fallback: defaults.iconSize, &notes)
+        appearance.minimumItemSpacing = clamped("Minimum item spacing", appearance.minimumItemSpacing, AppearanceConfiguration.minimumItemSpacingRange, fallback: defaults.minimumItemSpacing, &notes)
+        appearance.ringSpacing = clamped("Ring spacing", appearance.ringSpacing, AppearanceConfiguration.ringSpacingRange, fallback: defaults.ringSpacing, &notes)
+        appearance.startingAngleDegrees = clamped("Starting angle", appearance.startingAngleDegrees, AppearanceConfiguration.startingAngleRange, fallback: defaults.startingAngleDegrees, &notes)
+        appearance.opacity = clamped("Backdrop opacity", appearance.opacity, AppearanceConfiguration.opacityRange, fallback: defaults.opacity, &notes)
+        appearance.hoverScale = clamped("Hover scale", appearance.hoverScale, AppearanceConfiguration.hoverScaleRange, fallback: defaults.hoverScale, &notes)
+        repaired.appearance = appearance
+
+        var seenPageIDs = Set<UUID>()
+        var seenRingIDs = Set<UUID>()
+        var seenItemIDs = Set<UUID>()
+        repairPage(
+            &repaired.root,
+            isRoot: true,
+            seenPageIDs: &seenPageIDs,
+            seenRingIDs: &seenRingIDs,
+            seenItemIDs: &seenItemIDs,
+            notes: &notes
+        )
+        return (repaired, notes)
+    }
+
+    private static func clamped(
+        _ label: String,
+        _ value: Double,
+        _ range: ClosedRange<Double>,
+        fallback: Double,
+        _ notes: inout [String]
+    ) -> Double {
+        guard value.isFinite else {
+            notes.append("\(label) was not a number; reset to \(format(fallback)).")
+            return fallback
+        }
+        guard !range.contains(value) else { return value }
+        let result = min(max(value, range.lowerBound), range.upperBound)
+        notes.append("\(label) \(format(value)) was outside \(format(range.lowerBound))–\(format(range.upperBound)); set to \(format(result)).")
+        return result
+    }
+
+    private static func clampedOverride(
+        _ label: String,
+        _ value: Double?,
+        _ range: ClosedRange<Double>,
+        _ notes: inout [String]
+    ) -> Double? {
+        guard let value else { return nil }
+        guard value.isFinite else {
+            notes.append("\(label) was not a number; reset to automatic.")
+            return nil
+        }
+        guard !range.contains(value) else { return value }
+        let result = min(max(value, range.lowerBound), range.upperBound)
+        notes.append("\(label) \(format(value)) was outside \(format(range.lowerBound))–\(format(range.upperBound)); set to \(format(result)).")
+        return result
+    }
+
+    private static func format(_ value: Double) -> String {
+        value.rounded() == value ? String(Int(value)) : String(format: "%.2f", value)
+    }
+
+    private static func repairPage(
+        _ page: inout OrbitalPage,
+        isRoot: Bool,
+        seenPageIDs: inout Set<UUID>,
+        seenRingIDs: inout Set<UUID>,
+        seenItemIDs: inout Set<UUID>,
+        notes: inout [String]
+    ) {
+        if !seenPageIDs.insert(page.id).inserted {
+            page.id = UUID()
+            seenPageIDs.insert(page.id)
+            notes.append("Folder “\(page.name)” had a duplicate identifier; assigned a new one.")
+        }
+        if page.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            page.name = isRoot ? "Root" : "Untitled Folder"
+            notes.append("A folder had an empty name; renamed to “\(page.name)”.")
+        }
+        if let filename = page.customIconFilename, !ConfigurationValidator.isSafeIconFilename(filename) {
+            page.customIconFilename = nil
+            notes.append("Folder “\(page.name)” referenced an unsafe icon file name; reverted to its symbol.")
+        }
+
+        for ringIndex in page.rings.indices {
+            var ring = page.rings[ringIndex]
+            if !seenRingIDs.insert(ring.id).inserted {
+                ring.id = UUID()
+                seenRingIDs.insert(ring.id)
+                notes.append("Ring “\(ring.name)” had a duplicate identifier; assigned a new one.")
+            }
+            if ring.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                ring.name = ringIndex == 0 ? "Inner Ring" : "Ring \(ringIndex + 1)"
+                notes.append("A ring in “\(page.name)” had an empty name; renamed to “\(ring.name)”.")
+            }
+            let prefix = "Ring “\(ring.name)”"
+            ring.iconSizeOverride = clampedOverride("\(prefix) icon size", ring.iconSizeOverride, AppearanceConfiguration.iconSizeRange, &notes)
+            ring.radiusOverride = clampedOverride("\(prefix) radius", ring.radiusOverride, ConfigurationValidator.radiusOverrideRange, &notes)
+            ring.minimumItemSpacingOverride = clampedOverride("\(prefix) item spacing", ring.minimumItemSpacingOverride, AppearanceConfiguration.minimumItemSpacingRange, &notes)
+            ring.startingAngleDegreesOverride = clampedOverride("\(prefix) starting angle", ring.startingAngleDegreesOverride, AppearanceConfiguration.startingAngleRange, &notes)
+
+            var keptItems: [OrbitalItem] = []
+            keptItems.reserveCapacity(ring.items.count)
+            for var item in ring.items {
+                if !seenItemIDs.insert(item.id).inserted {
+                    item.id = UUID()
+                    seenItemIDs.insert(item.id)
+                    notes.append("“\(item.displayName)” had a duplicate identifier; assigned a new one.")
+                }
+                switch item.kind {
+                case .application(let app):
+                    let trimmedPath = app.path.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmedPath.isEmpty || !trimmedPath.hasPrefix("/") || trimmedPath.contains("\0") {
+                        notes.append("Removed “\(app.name)” because its application path ‘\(app.path)’ is not a valid absolute path.")
+                        continue
+                    }
+                case .folder(var child):
+                    repairPage(
+                        &child,
+                        isRoot: false,
+                        seenPageIDs: &seenPageIDs,
+                        seenRingIDs: &seenRingIDs,
+                        seenItemIDs: &seenItemIDs,
+                        notes: &notes
+                    )
+                    item.kind = .folder(child)
+                }
+                keptItems.append(item)
+            }
+            ring.items = keptItems
+            page.rings[ringIndex] = ring
         }
     }
 }

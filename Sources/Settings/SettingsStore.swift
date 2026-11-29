@@ -58,6 +58,32 @@ public final class OrbitalAppModel: ObservableObject {
 
     public var onConfigurationCommitted: ((OrbitalConfiguration) -> Void)?
 
+    /// Delay before coalesced (slider-driven) edits are written to disk and pushed to the launcher.
+    public static let coalescedCommitDelay: Duration = .milliseconds(350)
+    /// True while coalesced edits are applied in memory but not yet saved.
+    public private(set) var hasPendingChanges = false
+    private var pendingCommitTask: Task<Void, Never>?
+    /// Last configuration successfully written to disk (baseline for custom icon cleanup).
+    private var persistedConfiguration: OrbitalConfiguration
+    /// Custom icon files no longer referenced by a committed edit. They are deleted only when the editing
+    /// session ends (Settings closes / app quits), so Undo can still bring a replaced or deleted icon back.
+    private var pendingIconDeletions = Set<String>()
+
+    /// Undo history for configuration edits in Settings (also used by text fields in the Settings window).
+    public let undoManager = UndoManager()
+
+    private var discoveredApplicationsCache: [DiscoveredApplication]?
+
+    /// Separate small-icon cache for the application picker, so browsing hundreds of apps never evicts the
+    /// launcher's prewarmed icons from the shared cache.
+    public private(set) lazy var pickerIconCache = IconCache(
+        applicationService: applicationService,
+        configStore: configStore,
+        maxItemCount: 400,
+        maxCostBytes: 8 * 1024 * 1024,
+        renderPointSize: 32
+    )
+
     public init(
         loadReport: ConfigurationLoadReport,
         configStore: ConfigurationStore,
@@ -69,6 +95,7 @@ public final class OrbitalAppModel: ObservableObject {
     ) {
         self.loadReport = loadReport
         self.configuration = loadReport.configuration
+        self.persistedConfiguration = loadReport.configuration
         self.selectedPageID = loadReport.configuration.root.id
         self.configStore = configStore
         self.hotkeyManager = hotkeyManager
@@ -109,24 +136,141 @@ public final class OrbitalAppModel: ObservableObject {
 
     // MARK: - Validated Configuration Mutations
 
+    /// Validates and applies a configuration edit.
+    ///
+    /// - Parameter coalescing: Pass `true` for continuous input such as slider drags. The edit is applied in
+    ///   memory immediately (so the live preview updates), but the disk write and launcher refresh are deferred
+    ///   until input pauses for `coalescedCommitDelay`, instead of happening on every slider tick.
+    ///   A continuous burst of coalesced edits registers a single undo step.
+    /// - Parameter actionName: Shown in Edit ▸ Undo / Redo (e.g. "Undo Delete Ring").
     @discardableResult
-    public func mutateConfiguration(_ transform: (inout OrbitalConfiguration) throws -> Void) -> Bool {
+    public func mutateConfiguration(
+        actionName: String? = nil,
+        coalescing: Bool = false,
+        _ transform: (inout OrbitalConfiguration) throws -> Void
+    ) -> Bool {
         lastErrorMessage = nil
+        let previous = configuration
         var candidate = configuration
         do {
             try transform(&candidate)
             try ConfigurationValidator.validate(candidate)
-            try configStore.save(candidate)
-            configuration = candidate
-            if FolderNavigator.findPage(id: selectedPageID, in: candidate.root) == nil {
-                selectedPageID = candidate.root.id
-            }
-            onConfigurationCommitted?(candidate)
-            return true
         } catch {
             lastErrorMessage = error.localizedDescription
             return false
         }
+        guard candidate != previous else { return true }
+
+        if coalescing {
+            if !hasPendingChanges {
+                registerUndo(restoring: previous, actionName: actionName)
+            }
+            applyInMemory(candidate)
+            hasPendingChanges = true
+            schedulePendingCommit()
+            return true
+        }
+        guard commit(candidate) else { return false }
+        registerUndo(restoring: previous, actionName: actionName)
+        return true
+    }
+
+    /// Immediately saves any coalesced edits (e.g. when Settings closes or the app quits).
+    public func flushPendingChanges() {
+        guard hasPendingChanges else { return }
+        _ = commit(configuration)
+    }
+
+    /// Ends a Settings editing session: saves pending edits, deletes custom icon files that are no longer
+    /// referenced, and clears the undo history (which could otherwise point at those deleted files).
+    public func finalizeEditingSession() {
+        flushPendingChanges()
+        let deletable = pendingIconDeletions.subtracting(configuration.root.referencedCustomIconFilenames)
+        if !deletable.isEmpty {
+            configStore.removeCustomIcons(named: deletable)
+        }
+        pendingIconDeletions.removeAll()
+        undoManager.removeAllActions()
+    }
+
+    // MARK: - Undo / Redo
+
+    private func registerUndo(restoring snapshot: OrbitalConfiguration, actionName: String?) {
+        // With event-based grouping (the normal UI case) AppKit groups per event; tests and other callers that
+        // disable it get one explicit group per edit.
+        let needsExplicitGroup = !undoManager.groupsByEvent
+        if needsExplicitGroup { undoManager.beginUndoGrouping() }
+        undoManager.registerUndo(withTarget: self) { model in
+            MainActor.assumeIsolated {
+                model.restoreSnapshot(snapshot, actionName: actionName)
+            }
+        }
+        if let actionName {
+            undoManager.setActionName(actionName)
+        }
+        if needsExplicitGroup { undoManager.endUndoGrouping() }
+    }
+
+    /// Applies an undo/redo snapshot and registers the inverse step.
+    private func restoreSnapshot(_ snapshot: OrbitalConfiguration, actionName: String?) {
+        let current = configuration
+        var target = snapshot
+        if target.hotkey != current.hotkey {
+            // Keep the saved shortcut identical to the one that is actually registered.
+            if case .failure = hotkeyManager.register(target.hotkey) {
+                target.hotkey = hotkeyManager.currentHotkey ?? current.hotkey
+            }
+        }
+        registerUndo(restoring: current, actionName: actionName)
+        _ = commit(target)
+    }
+
+    private func commit(_ candidate: OrbitalConfiguration) -> Bool {
+        let hadPendingChanges = hasPendingChanges
+        cancelPendingCommit()
+        do {
+            try configStore.save(candidate)
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            if hadPendingChanges {
+                // Earlier coalesced edits are still only in memory; retry them on the next flush.
+                hasPendingChanges = true
+            }
+            return false
+        }
+
+        // Remember custom icon files this edit stopped referencing (replaced, cleared, or deleted folders);
+        // `finalizeEditingSession` deletes the ones that are still unreferenced.
+        pendingIconDeletions.formUnion(
+            persistedConfiguration.root.referencedCustomIconFilenames
+                .subtracting(candidate.root.referencedCustomIconFilenames)
+        )
+        persistedConfiguration = candidate
+        applyInMemory(candidate)
+        onConfigurationCommitted?(candidate)
+        return true
+    }
+
+    private func applyInMemory(_ candidate: OrbitalConfiguration) {
+        configuration = candidate
+        if FolderNavigator.findPage(id: selectedPageID, in: candidate.root) == nil {
+            selectedPageID = candidate.root.id
+        }
+    }
+
+    private func schedulePendingCommit() {
+        pendingCommitTask?.cancel()
+        pendingCommitTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: OrbitalAppModel.coalescedCommitDelay)
+            guard !Task.isCancelled else { return }
+            self?.flushPendingChanges()
+        }
+    }
+
+    private func cancelPendingCommit() {
+        pendingCommitTask?.cancel()
+        pendingCommitTask = nil
+        hasPendingChanges = false
     }
 
     @discardableResult
@@ -134,13 +278,19 @@ public final class OrbitalAppModel: ObservableObject {
         lastErrorMessage = nil
         statusMessage = nil
 
+        let previousHotkey = hotkeyManager.currentHotkey
         switch hotkeyManager.register(newHotkey) {
         case .success(let registered):
-            let saved = mutateConfiguration { cfg in
+            let saved = mutateConfiguration(actionName: "Change Shortcut") { cfg in
                 cfg.hotkey = registered
             }
             if saved {
                 statusMessage = "Shortcut updated to \(registered.displayString)."
+            } else if let previousHotkey, previousHotkey != registered {
+                // Keep the active shortcut identical to the saved one.
+                let saveError = lastErrorMessage
+                _ = hotkeyManager.register(previousHotkey)
+                lastErrorMessage = saveError
             }
             return saved
         case .failure(let error):
@@ -165,7 +315,7 @@ public final class OrbitalAppModel: ObservableObject {
     // MARK: - Ring & Folder Editing
 
     public func addRing(toPage pageID: UUID) {
-        mutateConfiguration { cfg in
+        mutateConfiguration(actionName: "Add Ring") { cfg in
             FolderNavigator.updatePage(id: pageID, in: &cfg.root) { page in
                 let nextNumber = page.rings.count + 1
                 let name = nextNumber == 1 ? "Inner Ring" : "Ring \(nextNumber)"
@@ -180,7 +330,7 @@ public final class OrbitalAppModel: ObservableObject {
             lastErrorMessage = "Ring name cannot be empty."
             return
         }
-        mutateConfiguration { cfg in
+        mutateConfiguration(actionName: "Rename Ring") { cfg in
             FolderNavigator.updatePage(id: pageID, in: &cfg.root) { page in
                 if let idx = page.rings.firstIndex(where: { $0.id == ringID }) {
                     page.rings[idx].name = trimmed
@@ -195,9 +345,10 @@ public final class OrbitalAppModel: ObservableObject {
         iconSize: Double?,
         radius: Double?,
         spacing: Double?,
-        startAngle: Double?
+        startAngle: Double?,
+        coalescing: Bool = false
     ) {
-        mutateConfiguration { cfg in
+        mutateConfiguration(actionName: "Change Ring Geometry", coalescing: coalescing) { cfg in
             FolderNavigator.updatePage(id: pageID, in: &cfg.root) { page in
                 if let idx = page.rings.firstIndex(where: { $0.id == ringID }) {
                     page.rings[idx].iconSizeOverride = iconSize
@@ -210,7 +361,7 @@ public final class OrbitalAppModel: ObservableObject {
     }
 
     public func moveRing(onPage pageID: UUID, from index: Int, by offset: Int) {
-        mutateConfiguration { cfg in
+        mutateConfiguration(actionName: "Move Ring") { cfg in
             FolderNavigator.updatePage(id: pageID, in: &cfg.root) { page in
                 let dest = index + offset
                 guard page.rings.indices.contains(index), page.rings.indices.contains(dest) else { return }
@@ -221,7 +372,7 @@ public final class OrbitalAppModel: ObservableObject {
     }
 
     public func deleteRing(ringID: UUID, onPage pageID: UUID) {
-        mutateConfiguration { cfg in
+        mutateConfiguration(actionName: "Delete Ring") { cfg in
             FolderNavigator.updatePage(id: pageID, in: &cfg.root) { page in
                 page.rings.removeAll { $0.id == ringID }
             }
@@ -229,17 +380,51 @@ public final class OrbitalAppModel: ObservableObject {
     }
 
     public func addApplication(_ app: DiscoveredApplication, toRing ringID: UUID, onPage pageID: UUID) {
-        let item = OrbitalItem.application(
-            name: app.name,
-            bundleIdentifier: app.bundleIdentifier,
-            path: app.path
-        )
-        mutateConfiguration { cfg in
+        addApplications([app], toRing: ringID, onPage: pageID)
+    }
+
+    /// Adds several applications to a ring as one edit (one undo step).
+    public func addApplications(_ apps: [DiscoveredApplication], toRing ringID: UUID, onPage pageID: UUID) {
+        guard !apps.isEmpty else { return }
+        let items = apps.map {
+            OrbitalItem.application(name: $0.name, bundleIdentifier: $0.bundleIdentifier, path: $0.path)
+        }
+        mutateConfiguration(actionName: apps.count == 1 ? "Add Application" : "Add Applications") { cfg in
             FolderNavigator.updatePage(id: pageID, in: &cfg.root) { page in
                 if let idx = page.rings.firstIndex(where: { $0.id == ringID }) {
-                    page.rings[idx].items.append(item)
+                    page.rings[idx].items.append(contentsOf: items)
                 }
             }
+        }
+    }
+
+    /// Standardized paths of applications already on a page (any ring), for "Added" badges in the picker.
+    public func applicationPaths(onPage pageID: UUID) -> Set<String> {
+        guard let page = FolderNavigator.findPage(id: pageID, in: configuration.root) else { return [] }
+        var paths = Set<String>()
+        for ring in page.rings {
+            for item in ring.items {
+                if let reference = item.applicationReference {
+                    paths.insert(URL(fileURLWithPath: reference.path).standardizedFileURL.path)
+                }
+            }
+        }
+        return paths
+    }
+
+    /// Installed applications, scanned once and then reused until a refresh is requested.
+    public func discoveredApplications(refresh: Bool = false) async -> [DiscoveredApplication] {
+        if !refresh, let cached = discoveredApplicationsCache {
+            return cached
+        }
+        let apps = await applicationService.discoverApplications()
+        discoveredApplicationsCache = apps
+        return apps
+    }
+
+    public func applyLayoutPreset(_ preset: LayoutPreset) {
+        mutateConfiguration(actionName: "Apply \(preset.displayName) Layout") { cfg in
+            preset.apply(to: &cfg.appearance)
         }
     }
 
@@ -257,7 +442,7 @@ public final class OrbitalAppModel: ObservableObject {
             symbolName: symbolName
         )
         let folderItem = OrbitalItem.folder(page: newFolderPage)
-        let ok = mutateConfiguration { cfg in
+        let ok = mutateConfiguration(actionName: "New Folder") { cfg in
             FolderNavigator.updatePage(id: pageID, in: &cfg.root) { page in
                 if let idx = page.rings.firstIndex(where: { $0.id == ringID }) {
                     page.rings[idx].items.append(folderItem)
@@ -273,35 +458,39 @@ public final class OrbitalAppModel: ObservableObject {
             lastErrorMessage = "Folder name cannot be empty."
             return
         }
-        mutateConfiguration { cfg in
+        mutateConfiguration(actionName: "Rename Folder") { cfg in
             FolderNavigator.updatePage(id: pageID, in: &cfg.root) { page in
                 page.name = trimmed
             }
         }
     }
 
+    // Folder icon cache keys include the symbol name and custom icon filename (new imports get a new
+    // filename), so these edits never need to clear — and thereby cold-start — the shared icon cache.
+
     public func setFolderSymbol(pageID: UUID, symbolName: String?) {
-        mutateConfiguration { cfg in
+        mutateConfiguration(actionName: "Change Folder Icon") { cfg in
             FolderNavigator.updatePage(id: pageID, in: &cfg.root) { page in
                 page.symbolName = symbolName
                 page.customIconFilename = nil
             }
         }
-        iconCache.clear()
     }
 
     public func importCustomFolderIcon(pageID: UUID, from url: URL) {
         lastErrorMessage = nil
         do {
             let filename = try configStore.importCustomIcon(from: url)
-            let ok = mutateConfiguration { cfg in
+            let ok = mutateConfiguration(actionName: "Change Folder Icon") { cfg in
                 FolderNavigator.updatePage(id: pageID, in: &cfg.root) { page in
                     page.customIconFilename = filename
                 }
             }
             if ok {
-                iconCache.clear()
                 statusMessage = "Updated custom folder icon."
+            } else {
+                // Don't leave the freshly imported file behind if the configuration change was rejected.
+                configStore.removeCustomIcons(named: [filename])
             }
         } catch {
             lastErrorMessage = error.localizedDescription
@@ -309,29 +498,28 @@ public final class OrbitalAppModel: ObservableObject {
     }
 
     public func clearCustomFolderIcon(pageID: UUID) {
-        mutateConfiguration { cfg in
+        mutateConfiguration(actionName: "Clear Folder Icon") { cfg in
             FolderNavigator.updatePage(id: pageID, in: &cfg.root) { page in
                 page.customIconFilename = nil
             }
         }
-        iconCache.clear()
     }
 
     public func deleteItem(itemID: UUID) {
-        mutateConfiguration { cfg in
+        mutateConfiguration(actionName: "Remove from Orbital") { cfg in
             _ = FolderNavigator.removeItem(id: itemID, in: &cfg.root)
         }
     }
 
     public func repairApplicationItem(itemID: UUID, with discovered: DiscoveredApplication) {
-        mutateConfiguration { cfg in
+        // Application icons are cached by resolved bundle path, so the repaired reference gets its own entry.
+        mutateConfiguration(actionName: "Repair Application") { cfg in
             Self.replaceApplicationReference(itemID: itemID, reference: discovered.toReference(), in: &cfg.root)
         }
-        iconCache.clear()
     }
 
     public func reorderItem(itemID: UUID, inRing ringID: UUID, onPage pageID: UUID, by offset: Int) {
-        mutateConfiguration { cfg in
+        mutateConfiguration(actionName: "Reorder Item") { cfg in
             FolderNavigator.updatePage(id: pageID, in: &cfg.root) { page in
                 guard let rIdx = page.rings.firstIndex(where: { $0.id == ringID }),
                       let iIdx = page.rings[rIdx].items.firstIndex(where: { $0.id == itemID }) else { return }
@@ -344,7 +532,7 @@ public final class OrbitalAppModel: ObservableObject {
     }
 
     public func moveItem(itemID: UUID, toPage targetPageID: UUID, ringID targetRingID: UUID, at index: Int? = nil) {
-        mutateConfiguration { cfg in
+        mutateConfiguration(actionName: "Move Item") { cfg in
             try FolderNavigator.moveItem(
                 itemID: itemID,
                 toPage: targetPageID,
@@ -357,7 +545,7 @@ public final class OrbitalAppModel: ObservableObject {
 
     /// Moves an item into a target folder page's first ring (creating an Inner Ring if the folder has none).
     public func moveItem(itemID: UUID, intoFolderPage targetPageID: UUID) {
-        mutateConfiguration { cfg in
+        mutateConfiguration(actionName: "Move Item") { cfg in
             guard var targetPage = FolderNavigator.findPage(id: targetPageID, in: cfg.root) else {
                 throw HierarchyMutationError.pageNotFound(targetPageID)
             }
@@ -387,6 +575,7 @@ public final class OrbitalAppModel: ObservableObject {
     public func exportConfiguration(to url: URL) {
         lastErrorMessage = nil
         statusMessage = nil
+        flushPendingChanges()
         do {
             try configStore.exportConfiguration(configuration, to: url)
             statusMessage = "Exported configuration to \(url.lastPathComponent)."
@@ -395,18 +584,22 @@ public final class OrbitalAppModel: ObservableObject {
         }
     }
 
+    @discardableResult
     public func importConfiguration(from url: URL) -> Bool {
         lastErrorMessage = nil
         statusMessage = nil
         do {
-            let imported = try configStore.importConfiguration(from: url)
-            try configStore.save(imported)
-            configuration = imported
-            selectedPageID = imported.root.id
-            iconCache.clear()
-            _ = hotkeyManager.register(imported.hotkey)
-            onConfigurationCommitted?(imported)
-            statusMessage = "Imported configuration from \(url.lastPathComponent)."
+            let result = try configStore.importConfigurationWithReport(from: url)
+            let hotkeyProblem = try replaceConfiguration(with: result.configuration, actionName: "Import Configuration")
+            var message = "Imported configuration from \(url.lastPathComponent)."
+            if !result.repairNotes.isEmpty {
+                let count = result.repairNotes.count
+                message += " Fixed \(count) invalid setting\(count == 1 ? "" : "s")."
+            }
+            statusMessage = message
+            if let hotkeyProblem {
+                lastErrorMessage = "Imported, but its shortcut could not be used: \(hotkeyProblem)"
+            }
             return true
         } catch {
             lastErrorMessage = "Import failed: \(error.localizedDescription)"
@@ -417,18 +610,53 @@ public final class OrbitalAppModel: ObservableObject {
     public func resetToStarterConfiguration() {
         lastErrorMessage = nil
         statusMessage = nil
-        let starter = ConfigurationStore.makeStarterConfiguration()
         do {
-            try configStore.save(starter)
-            configuration = starter
-            selectedPageID = starter.root.id
-            iconCache.clear()
-            _ = hotkeyManager.register(starter.hotkey)
-            onConfigurationCommitted?(starter)
+            let hotkeyProblem = try replaceConfiguration(with: ConfigurationStore.makeStarterConfiguration(), actionName: "Reset Configuration")
             statusMessage = "Configuration reset to starter defaults."
+            if let hotkeyProblem {
+                lastErrorMessage = "Reset, but the default shortcut could not be used: \(hotkeyProblem)"
+            }
         } catch {
             lastErrorMessage = "Reset failed: \(error.localizedDescription)"
         }
+    }
+
+    /// Replaces the whole configuration (import / reset) while keeping the saved shortcut identical to the
+    /// shortcut that is actually registered. If the new shortcut cannot be registered, `HotkeyManager` keeps the
+    /// previous one active, and that previous shortcut is what gets saved.
+    ///
+    /// - Returns: A description of the shortcut problem, or `nil` if the new shortcut is active.
+    private func replaceConfiguration(with newConfiguration: OrbitalConfiguration, actionName: String) throws -> String? {
+        let previous = configuration
+        cancelPendingCommit()
+        var candidate = newConfiguration
+        let previousHotkey = hotkeyManager.currentHotkey
+        var hotkeyProblem: String?
+        if case .failure(let error) = hotkeyManager.register(candidate.hotkey) {
+            hotkeyProblem = error.localizedDescription
+            if let active = hotkeyManager.currentHotkey {
+                candidate.hotkey = active
+            }
+        }
+
+        do {
+            try configStore.save(candidate)
+        } catch {
+            if let previousHotkey, previousHotkey != hotkeyManager.currentHotkey {
+                _ = hotkeyManager.register(previousHotkey)
+            }
+            throw error
+        }
+
+        // Whole-configuration replacement intentionally does not delete custom icon files, so older backups
+        // that reference icons by filename can still be restored afterwards.
+        persistedConfiguration = candidate
+        configuration = candidate
+        selectedPageID = candidate.root.id
+        iconCache.clear()
+        onConfigurationCommitted?(candidate)
+        registerUndo(restoring: previous, actionName: actionName)
+        return hotkeyProblem
     }
 
     private static func replaceApplicationReference(itemID: UUID, reference: ApplicationReference, in page: inout OrbitalPage) {

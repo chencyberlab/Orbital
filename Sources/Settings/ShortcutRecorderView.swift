@@ -36,7 +36,9 @@ public struct ShortcutRecorderView: View {
                         viewState.recorderHint = nil
                         // Resume first so HotkeyManager accepts live registration immediately
                         model.resumeHotkeyAfterRecording()
-                        _ = model.updateHotkey(captured)
+                        if model.updateHotkey(captured) && captured.mayBlockOptionCharacters {
+                            viewState.recorderHint = "Note: ⌥ shortcuts without ⌘ or ⌃ can stop you typing special characters (such as ø or ©) in other apps."
+                        }
                     },
                     onInvalidKey: { message in
                         viewState.recorderHint = message
@@ -237,8 +239,8 @@ private final class ShortcutCaptureButton: NSButton {
         }
 
         let candidate = HotkeyConfiguration(keyCode: keyCode, modifiers: modifiers)
-        guard candidate.isValid else {
-            onInvalidKey?("Unsupported key combination.")
+        if let reason = candidate.validationFailureReason {
+            onInvalidKey?("\(reason).")
             return nil
         }
 

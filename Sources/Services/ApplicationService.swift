@@ -213,17 +213,21 @@ public final class ApplicationService: @unchecked Sendable {
         return .missing(reason: "Application could not be found at '\(reference.path)'.")
     }
 
+    /// Resolves a bundle identifier through LaunchServices only.
+    ///
+    /// LaunchServices already indexes `/Applications`, `/System/Applications`, and `~/Applications`, so a
+    /// filesystem scan fallback would almost never find anything it missed — yet it cost tens of milliseconds
+    /// per uninstalled app, synchronously on the main thread, every time the launcher or Settings rendered.
     private func resolveURL(forBundleIdentifier bundleID: String) -> URL? {
-        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID),
-           fileManager.fileExists(atPath: url.path) {
-            return url
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID),
+              fileManager.fileExists(atPath: url.path) else {
+            return nil
         }
-        // Fallback: search configured app directories for an exact matching CFBundleIdentifier.
-        let discovered = Self.scanRoots(searchRoots)
-        if let match = discovered.first(where: { $0.bundleIdentifier == bundleID }) {
-            return URL(fileURLWithPath: match.path)
+        // Never resolve to a bundle that claims a different identifier.
+        if let foundID = Bundle(url: url)?.bundleIdentifier, foundID != bundleID {
+            return nil
         }
-        return nil
+        return url
     }
 
     /// Opens or activates a resolved macOS application using NSWorkspace.
@@ -273,11 +277,11 @@ public final class ApplicationService: @unchecked Sendable {
         let response: NSApplication.ModalResponse
         if let parentWindow {
             // Keep synchronous convenience for sheet-less modal in accessory app without losing panel focus
-            NSApp.activate(ignoringOtherApps: true)
+            NSApp.activate()
             parentWindow.makeKeyAndOrderFront(nil)
             response = panel.runModal()
         } else {
-            NSApp.activate(ignoringOtherApps: true)
+            NSApp.activate()
             response = panel.runModal()
         }
 

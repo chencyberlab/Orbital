@@ -26,25 +26,108 @@ public enum OpeningPosition: String, Codable, CaseIterable, Hashable, Sendable {
     }
 }
 
+/// Highlight / selection colour used by the launcher. `.system` follows the macOS accent colour.
+public enum LauncherAccent: String, Codable, CaseIterable, Hashable, Sendable {
+    case system
+    case blue
+    case purple
+    case pink
+    case red
+    case orange
+    case yellow
+    case green
+    case graphite
+
+    public var displayName: String {
+        switch self {
+        case .system: return "System Accent"
+        case .blue: return "Blue"
+        case .purple: return "Purple"
+        case .pink: return "Pink"
+        case .red: return "Red"
+        case .orange: return "Orange"
+        case .yellow: return "Yellow"
+        case .green: return "Green"
+        case .graphite: return "Graphite"
+        }
+    }
+}
+
+/// How the launcher disc's background is drawn.
+public enum BackdropStyle: String, Codable, CaseIterable, Hashable, Sendable {
+    /// Translucent native material (the original look).
+    case glass
+    /// Translucent material washed with the accent colour.
+    case tinted
+    /// Opaque surface (also used automatically when macOS Reduce Transparency is on).
+    case solid
+
+    public var displayName: String {
+        switch self {
+        case .glass: return "Glass"
+        case .tinted: return "Tinted"
+        case .solid: return "Solid"
+        }
+    }
+}
+
+/// Entrance animation used when motion is not reduced.
+public enum EntranceStyle: String, Codable, CaseIterable, Hashable, Sendable {
+    /// Icons spring outward from the centre, ring by ring.
+    case bloom
+    /// The whole disc scales up and fades in.
+    case zoom
+
+    public var displayName: String {
+        switch self {
+        case .bloom: return "Bloom"
+        case .zoom: return "Zoom"
+        }
+    }
+}
+
 public struct BehaviorConfiguration: Codable, Equatable, Hashable, Sendable {
     public var openingPosition: OpeningPosition
     public var resetToRootOnDismiss: Bool
     public var showTooltips: Bool
+    /// When on, any point on the disc selects the nearest icon (no dead zones between icons).
+    public var magneticSelection: Bool
 
     public static let `default` = BehaviorConfiguration(
         openingPosition: .cursor,
         resetToRootOnDismiss: true,
-        showTooltips: true
+        showTooltips: true,
+        magneticSelection: true
     )
 
     public init(
         openingPosition: OpeningPosition = .cursor,
         resetToRootOnDismiss: Bool = true,
-        showTooltips: Bool = true
+        showTooltips: Bool = true,
+        magneticSelection: Bool = true
     ) {
         self.openingPosition = openingPosition
         self.resetToRootOnDismiss = resetToRootOnDismiss
         self.showTooltips = showTooltips
+        self.magneticSelection = magneticSelection
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case openingPosition
+        case resetToRootOnDismiss
+        case showTooltips
+        case magneticSelection
+    }
+
+    /// Every field falls back to its default when missing or unrecognised, so configurations written by older
+    /// (or newer) Orbital versions keep loading instead of being treated as corrupted.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = BehaviorConfiguration.default
+        self.openingPosition = (try? c.decodeIfPresent(OpeningPosition.self, forKey: .openingPosition)) ?? d.openingPosition
+        self.resetToRootOnDismiss = (try? c.decodeIfPresent(Bool.self, forKey: .resetToRootOnDismiss)) ?? d.resetToRootOnDismiss
+        self.showTooltips = (try? c.decodeIfPresent(Bool.self, forKey: .showTooltips)) ?? d.showTooltips
+        self.magneticSelection = (try? c.decodeIfPresent(Bool.self, forKey: .magneticSelection)) ?? d.magneticSelection
     }
 }
 
@@ -58,6 +141,11 @@ public struct AppearanceConfiguration: Codable, Equatable, Hashable, Sendable {
     public var animationsEnabled: Bool
     public var reduceMotion: Bool
     public var hoverScale: Double
+    public var accent: LauncherAccent
+    public var backdropStyle: BackdropStyle
+    public var entranceStyle: EntranceStyle
+    public var showRingGuides: Bool
+    public var showRunningIndicators: Bool
 
     public static let iconSizeRange: ClosedRange<Double> = 28...96
     public static let minimumItemSpacingRange: ClosedRange<Double> = 4...48
@@ -66,17 +154,17 @@ public struct AppearanceConfiguration: Codable, Equatable, Hashable, Sendable {
     public static let opacityRange: ClosedRange<Double> = 0.35...1.0
     public static let hoverScaleRange: ClosedRange<Double> = 1.0...1.20
 
-    public static let `default` = AppearanceConfiguration(
-        iconSize: 48,
-        minimumItemSpacing: 14,
-        ringSpacing: 18,
-        startingAngleDegrees: 0,
-        opacity: 0.92,
-        theme: .adaptive,
-        animationsEnabled: true,
-        reduceMotion: false,
-        hoverScale: 1.10
-    )
+    /// Maps any stored angle (valid range −360…360) onto the −180…180 range the Settings sliders show,
+    /// so e.g. a stored 270° appears as the equivalent −90° instead of a slider pinned at 180°.
+    public static func normalizedSliderAngle(_ degrees: Double) -> Double {
+        guard degrees.isFinite else { return 0 }
+        var angle = degrees.truncatingRemainder(dividingBy: 360)
+        if angle > 180 { angle -= 360 }
+        if angle < -180 { angle += 360 }
+        return angle
+    }
+
+    public static let `default` = AppearanceConfiguration()
 
     public init(
         iconSize: Double = 48,
@@ -87,7 +175,12 @@ public struct AppearanceConfiguration: Codable, Equatable, Hashable, Sendable {
         theme: ThemeMode = .adaptive,
         animationsEnabled: Bool = true,
         reduceMotion: Bool = false,
-        hoverScale: Double = 1.10
+        hoverScale: Double = 1.10,
+        accent: LauncherAccent = .system,
+        backdropStyle: BackdropStyle = .glass,
+        entranceStyle: EntranceStyle = .bloom,
+        showRingGuides: Bool = true,
+        showRunningIndicators: Bool = true
     ) {
         self.iconSize = iconSize
         self.minimumItemSpacing = minimumItemSpacing
@@ -98,6 +191,11 @@ public struct AppearanceConfiguration: Codable, Equatable, Hashable, Sendable {
         self.animationsEnabled = animationsEnabled
         self.reduceMotion = reduceMotion
         self.hoverScale = hoverScale
+        self.accent = accent
+        self.backdropStyle = backdropStyle
+        self.entranceStyle = entranceStyle
+        self.showRingGuides = showRingGuides
+        self.showRunningIndicators = showRunningIndicators
     }
 
     enum CodingKeys: String, CodingKey {
@@ -110,8 +208,15 @@ public struct AppearanceConfiguration: Codable, Equatable, Hashable, Sendable {
         case animationsEnabled
         case reduceMotion
         case hoverScale
+        case accent
+        case backdropStyle
+        case entranceStyle
+        case showRingGuides
+        case showRunningIndicators
     }
 
+    /// Numeric fields keep strict type decoding (range problems are fixed by `ConfigurationRepair`), while enum and
+    /// boolean style options fall back to defaults when missing or unrecognised (e.g. an accent added in a newer build).
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = AppearanceConfiguration.default
@@ -120,9 +225,59 @@ public struct AppearanceConfiguration: Codable, Equatable, Hashable, Sendable {
         self.ringSpacing = try c.decodeIfPresent(Double.self, forKey: .ringSpacing) ?? d.ringSpacing
         self.startingAngleDegrees = try c.decodeIfPresent(Double.self, forKey: .startingAngleDegrees) ?? d.startingAngleDegrees
         self.opacity = try c.decodeIfPresent(Double.self, forKey: .opacity) ?? d.opacity
-        self.theme = try c.decodeIfPresent(ThemeMode.self, forKey: .theme) ?? d.theme
-        self.animationsEnabled = try c.decodeIfPresent(Bool.self, forKey: .animationsEnabled) ?? d.animationsEnabled
-        self.reduceMotion = try c.decodeIfPresent(Bool.self, forKey: .reduceMotion) ?? d.reduceMotion
+        self.theme = (try? c.decodeIfPresent(ThemeMode.self, forKey: .theme)) ?? d.theme
+        self.animationsEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .animationsEnabled)) ?? d.animationsEnabled
+        self.reduceMotion = (try? c.decodeIfPresent(Bool.self, forKey: .reduceMotion)) ?? d.reduceMotion
         self.hoverScale = try c.decodeIfPresent(Double.self, forKey: .hoverScale) ?? d.hoverScale
+        self.accent = (try? c.decodeIfPresent(LauncherAccent.self, forKey: .accent)) ?? d.accent
+        self.backdropStyle = (try? c.decodeIfPresent(BackdropStyle.self, forKey: .backdropStyle)) ?? d.backdropStyle
+        self.entranceStyle = (try? c.decodeIfPresent(EntranceStyle.self, forKey: .entranceStyle)) ?? d.entranceStyle
+        self.showRingGuides = (try? c.decodeIfPresent(Bool.self, forKey: .showRingGuides)) ?? d.showRingGuides
+        self.showRunningIndicators = (try? c.decodeIfPresent(Bool.self, forKey: .showRunningIndicators)) ?? d.showRunningIndicators
+    }
+}
+
+/// One-click geometry presets shown in Appearance settings.
+public enum LayoutPreset: String, CaseIterable, Identifiable, Sendable {
+    case compact
+    case balanced
+    case spacious
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .compact: return "Compact"
+        case .balanced: return "Balanced"
+        case .spacious: return "Spacious"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .compact: return "circle.circle"
+        case .balanced: return "circle.dashed"
+        case .spacious: return "circle"
+        }
+    }
+
+    private var values: (iconSize: Double, itemSpacing: Double, ringSpacing: Double) {
+        switch self {
+        case .compact: return (40, 8, 10)
+        case .balanced: return (48, 14, 18)
+        case .spacious: return (60, 20, 28)
+        }
+    }
+
+    public func apply(to appearance: inout AppearanceConfiguration) {
+        appearance.iconSize = values.iconSize
+        appearance.minimumItemSpacing = values.itemSpacing
+        appearance.ringSpacing = values.ringSpacing
+    }
+
+    public func matches(_ appearance: AppearanceConfiguration) -> Bool {
+        appearance.iconSize == values.iconSize
+            && appearance.minimumItemSpacing == values.itemSpacing
+            && appearance.ringSpacing == values.ringSpacing
     }
 }

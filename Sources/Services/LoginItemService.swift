@@ -49,6 +49,11 @@ public final class LoginItemService {
         }
     }
 
+    /// Opens System Settings ▸ General ▸ Login Items so the user can approve Orbital.
+    public func openSystemSettingsLoginItems() {
+        SMAppService.openSystemSettingsLoginItems()
+    }
+
     public func setEnabled(_ enabled: Bool) -> Result<LoginItemState, Error> {
         do {
             if enabled {

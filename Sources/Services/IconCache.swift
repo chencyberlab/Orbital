@@ -45,7 +45,12 @@ public final class IconCache {
     }
 
     public func icon(for reference: ApplicationReference) -> NSImage {
-        let resolution = applicationService.resolve(reference)
+        icon(for: reference, resolution: applicationService.resolve(reference))
+    }
+
+    /// Returns the icon for an already-resolved reference, so callers that also need the resolution
+    /// (missing/running badges) resolve each application only once per render.
+    public func icon(for reference: ApplicationReference, resolution: ApplicationResolution) -> NSImage {
         switch resolution {
         case .available(let url), .moved(let url, _):
             let key = "app:\(url.path)" as NSString
