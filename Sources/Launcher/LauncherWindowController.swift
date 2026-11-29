@@ -1,0 +1,302 @@
+import AppKit
+import Foundation
+
+/// Owns the single reusable floating `LauncherPanel`, resolves cursor display & screen bounds,
+/// manages focus restoration, and installs outside-click / deactivation monitors ONLY while visible.
+@MainActor
+public final class LauncherWindowController: NSObject, NSWindowDelegate {
+    public var onDismissRequested: ((DismissReason) -> Void)?
+    public var onBackRequested: (() -> Void)?
+    public var onScreenParametersChanged: (() -> Void)?
+
+    public let panel: LauncherPanel
+    public let radialView: LauncherRadialView
+
+    private let hostView: PanelHostView
+    private let shadowPadding: CGFloat = 28
+
+    private var globalMouseMonitor: Any?
+    private var localKeyMonitor: Any?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var appObservers: [NSObjectProtocol] = []
+
+    private var previouslyActiveApp: NSRunningApplication?
+    private var activeAnchorPoint: CGPoint = .zero
+    private var currentScreenFrame: CGRect = .zero
+
+    public enum DismissReason: Equatable, Sendable {
+        case escape
+        case hotkeyToggle
+        case centerCloseButton
+        case clickedOutside
+        case resignedFocus
+        case launchedApplication
+        case systemEvent
+    }
+
+    public override init() {
+        let initialSize = NSSize(width: 320, height: 320)
+        let pad: CGFloat = 28
+        let initialWindowRect = NSRect(x: 0, y: 0, width: initialSize.width + pad * 2, height: initialSize.height + pad * 2)
+        self.panel = LauncherPanel(contentRect: initialWindowRect)
+        self.hostView = PanelHostView(frame: NSRect(origin: .zero, size: initialWindowRect.size))
+        self.radialView = LauncherRadialView(frame: NSRect(x: pad, y: pad, width: initialSize.width, height: initialSize.height))
+        super.init()
+
+        hostView.addSubview(radialView)
+        hostView.onClickOutside = { [weak self] in
+            self?.onDismissRequested?(.clickedOutside)
+        }
+
+        panel.delegate = self
+        panel.contentView = hostView
+        panel.onEscapePressed = { [weak self] in
+            self?.onDismissRequested?(.escape)
+        }
+        panel.onBackPressed = { [weak self] in
+            self?.onBackRequested?()
+        }
+        radialView.onClickOutsideDisc = { [weak self] in
+            self?.onDismissRequested?(.clickedOutside)
+        }
+
+        installSystemObservers()
+    }
+
+    deinit {
+        // Explicit teardown() cleans up monitors and observers.
+    }
+
+    /// Resolves the display currently containing the mouse cursor (supports multi-display, mixed Retina, negative coordinates).
+    public func targetScreenForCurrentCursor() -> (screen: NSScreen, cursorLocation: CGPoint)? {
+        let mouse = NSEvent.mouseLocation
+        if let containing = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) {
+            return (containing, mouse)
+        }
+        if let fallback = NSScreen.main ?? NSScreen.screens.first {
+            return (fallback, CGPoint(x: fallback.visibleFrame.midX, y: fallback.visibleFrame.midY))
+        }
+        return nil
+    }
+
+    /// Positions and shows the reusable panel for an entrance animation.
+    public func presentPanel(
+        layout: PageLayoutResult,
+        screen: NSScreen,
+        anchorPoint: CGPoint,
+        positionMode: OpeningPosition,
+        capturePreviousApp: Bool
+    ) {
+        if capturePreviousApp {
+            let frontmost = NSWorkspace.shared.frontmostApplication
+            if frontmost?.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                previouslyActiveApp = frontmost
+            }
+        }
+
+        currentScreenFrame = screen.visibleFrame
+        let discOrigin = RingLayoutEngine.clampedPanelOrigin(
+            panelSize: layout.panelSize,
+            anchorPoint: anchorPoint,
+            usableScreenFrame: screen.visibleFrame,
+            positionMode: positionMode
+        )
+        let windowFrame = CGRect(
+            x: discOrigin.x - shadowPadding,
+            y: discOrigin.y - shadowPadding,
+            width: layout.panelSize.width + shadowPadding * 2,
+            height: layout.panelSize.height + shadowPadding * 2
+        )
+        activeAnchorPoint = CGPoint(x: windowFrame.midX, y: windowFrame.midY)
+
+        panel.setFrame(windowFrame, display: false)
+        hostView.frame = CGRect(origin: .zero, size: windowFrame.size)
+        radialView.frame = CGRect(
+            x: shadowPadding,
+            y: shadowPadding,
+            width: layout.panelSize.width,
+            height: layout.panelSize.height
+        )
+        CATransaction.flush()
+
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+        installVisibilityMonitors()
+    }
+
+    /// Updates panel geometry during a folder transition while keeping the launcher center anchored as closely as possible.
+    public func updatePanelGeometryForFolderTransition(
+        layout: PageLayoutResult,
+        positionMode: OpeningPosition
+    ) {
+        let usableFrame = currentVisibleFrameForPanel()
+        let desiredAnchor = CGPoint(x: panel.frame.midX, y: panel.frame.midY)
+        let discOrigin = RingLayoutEngine.clampedPanelOrigin(
+            panelSize: layout.panelSize,
+            anchorPoint: desiredAnchor,
+            usableScreenFrame: usableFrame,
+            positionMode: positionMode == .displayCenter ? .displayCenter : .cursor
+        )
+        let windowFrame = CGRect(
+            x: discOrigin.x - shadowPadding,
+            y: discOrigin.y - shadowPadding,
+            width: layout.panelSize.width + shadowPadding * 2,
+            height: layout.panelSize.height + shadowPadding * 2
+        )
+        activeAnchorPoint = CGPoint(x: windowFrame.midX, y: windowFrame.midY)
+        panel.setFrame(windowFrame, display: true)
+        hostView.frame = CGRect(origin: .zero, size: windowFrame.size)
+        radialView.frame = CGRect(
+            x: shadowPadding,
+            y: shadowPadding,
+            width: layout.panelSize.width,
+            height: layout.panelSize.height
+        )
+    }
+
+    /// Finishes hiding the panel ONLY after exit animation completes, removing all temporary event monitors
+    /// and restoring prior app focus when appropriate.
+    public func finishHidingPanel(reason: DismissReason) {
+        removeVisibilityMonitors()
+        radialView.prepareForHiddenState()
+        panel.orderOut(nil)
+
+        let shouldRestoreFocus: Bool
+        switch reason {
+        case .escape, .hotkeyToggle, .centerCloseButton:
+            shouldRestoreFocus = true
+        case .clickedOutside, .resignedFocus, .launchedApplication, .systemEvent:
+            shouldRestoreFocus = false
+        }
+
+        let appToRestore = previouslyActiveApp
+        previouslyActiveApp = nil
+
+        if shouldRestoreFocus, let appToRestore, !appToRestore.isTerminated {
+            appToRestore.activate()
+        }
+    }
+
+    public func clearSavedPreviousAppForLaunch() {
+        previouslyActiveApp = nil
+    }
+
+    public func teardown() {
+        removeVisibilityMonitors()
+        for obs in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+        workspaceObservers.removeAll()
+        for obs in appObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        appObservers.removeAll()
+        panel.orderOut(nil)
+    }
+
+    // MARK: - NSWindowDelegate
+
+    public func windowDidResignKey(_ notification: Notification) {
+        guard panel.isVisible else { return }
+        onDismissRequested?(.resignedFocus)
+    }
+
+    // MARK: - Event Monitors (Installed Only While Visible)
+
+    private func installVisibilityMonitors() {
+        if globalMouseMonitor == nil {
+            globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(
+                matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    self?.onDismissRequested?(.clickedOutside)
+                }
+            }
+        }
+    }
+
+    private func removeVisibilityMonitors() {
+        if let monitor = globalMouseMonitor {
+            NSEvent.removeMonitor(monitor)
+            globalMouseMonitor = nil
+        }
+        if let monitor = localKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            localKeyMonitor = nil
+        }
+    }
+
+    private func installSystemObservers() {
+        let nc = NotificationCenter.default
+        appObservers.append(
+            nc.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.onScreenParametersChanged?()
+                }
+            }
+        )
+        appObservers.append(
+            nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, self.panel.isVisible else { return }
+                    self.onDismissRequested?(.resignedFocus)
+                }
+            }
+        )
+
+        let wnc = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(
+            wnc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.onDismissRequested?(.systemEvent)
+                }
+            }
+        )
+        workspaceObservers.append(
+            wnc.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, self.panel.isVisible else { return }
+                    self.onDismissRequested?(.systemEvent)
+                }
+            }
+        )
+    }
+
+    private func currentVisibleFrameForPanel() -> CGRect {
+        if let screen = panel.screen {
+            return screen.visibleFrame
+        }
+        let center = CGPoint(x: panel.frame.midX, y: panel.frame.midY)
+        if let matching = NSScreen.screens.first(where: { $0.frame.contains(center) }) {
+            return matching.visibleFrame
+        }
+        return (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1280, height: 800)
+    }
+}
+
+/// Transparent root host view inside `LauncherPanel` giving the circular drop shadow
+/// unclipped room while routing clicks in the transparent margin to click-outside dismissal.
+@MainActor
+private final class PanelHostView: NSView {
+    var onClickOutside: (() -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+        layer?.masksToBounds = false
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onClickOutside?()
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        onClickOutside?()
+    }
+}

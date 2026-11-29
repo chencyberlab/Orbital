@@ -1,0 +1,1003 @@
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+@MainActor
+private final class RingsFoldersEditorState: ObservableObject {
+    @Published var appPickerTargetRingID: UUID?
+    @Published var newFolderTargetRingID: UUID?
+    @Published var newFolderName = ""
+    @Published var newFolderSymbol = "folder.fill"
+    @Published var showFolderIconPopover = false
+    @Published var iconSearchQuery = ""
+    @Published var renamingRingID: UUID?
+    @Published var renamingRingText = ""
+    @Published var editingPageName = ""
+    @Published var expandedRingSettings: Set<UUID> = []
+    @Published var pendingDeleteItem: OrbitalItem?
+    @Published var pendingDeleteRing: OrbitalRing?
+}
+
+/// Full native editor for concentric rings, virtual folders, drag-and-drop item movement,
+/// missing-app repair, custom folder icons, destructive-deletion confirmation, and live preview.
+public struct RingsFoldersEditorView: View {
+    @ObservedObject var model: OrbitalAppModel
+    @StateObject private var viewState = RingsFoldersEditorState()
+
+    public init(model: OrbitalAppModel) {
+        self.model = model
+    }
+
+    private var selectedPage: OrbitalPage {
+        model.currentSelectedPage
+    }
+
+    private var isEditingRoot: Bool {
+        selectedPage.id == model.configuration.root.id
+    }
+
+    public var body: some View {
+        HSplitView {
+            pageTreeSidebar
+                .frame(minWidth: 145, idealWidth: 165, maxWidth: 210)
+
+            ringAndItemEditor
+                .frame(minWidth: 360, idealWidth: 440)
+
+            RingLivePreviewView(
+                model: model,
+                page: selectedPage,
+                canNavigateBack: !isEditingRoot,
+                onNavigateIntoFolder: { folderID in
+                    model.selectedPageID = folderID
+                },
+                onNavigateBack: {
+                    if let parent = findParentPageID(of: selectedPage.id, in: model.configuration.root) {
+                        model.selectedPageID = parent
+                    } else {
+                        model.selectedPageID = model.configuration.root.id
+                    }
+                }
+            )
+            .padding(14)
+            .frame(minWidth: 260, idealWidth: 320)
+        }
+        .sheet(isPresented: Binding(
+            get: { viewState.appPickerTargetRingID != nil },
+            set: { if !$0 { viewState.appPickerTargetRingID = nil } }
+        )) {
+            if let ringID = viewState.appPickerTargetRingID {
+                ApplicationPickerView(
+                    applicationService: model.applicationService,
+                    iconCache: model.iconCache,
+                    onSelect: { discovered in
+                        model.addApplication(discovered, toRing: ringID, onPage: selectedPage.id)
+                        viewState.appPickerTargetRingID = nil
+                    },
+                    onCancel: {
+                        viewState.appPickerTargetRingID = nil
+                    }
+                )
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { viewState.newFolderTargetRingID != nil },
+            set: { if !$0 { viewState.newFolderTargetRingID = nil } }
+        )) {
+            newFolderSheet
+        }
+        .alert(
+            "Delete Folder “\(viewState.pendingDeleteItem?.displayName ?? "")”?",
+            isPresented: Binding(
+                get: { viewState.pendingDeleteItem != nil },
+                set: { if !$0 { viewState.pendingDeleteItem = nil } }
+            )
+        ) {
+            Button("Delete Folder", role: .destructive) {
+                if let item = viewState.pendingDeleteItem {
+                    model.deleteItem(itemID: item.id)
+                }
+                viewState.pendingDeleteItem = nil
+            }
+            Button("Cancel", role: .cancel) {
+                viewState.pendingDeleteItem = nil
+            }
+        } message: {
+            if let page = viewState.pendingDeleteItem?.folderPage {
+                Text("This will remove the virtual folder “\(page.name)” and all \(page.totalItemCount) nested launcher entries inside Orbital. Real macOS applications on your Mac will NOT be deleted or uninstalled.")
+            }
+        }
+        .alert(
+            "Delete Ring “\(viewState.pendingDeleteRing?.name ?? "")”?",
+            isPresented: Binding(
+                get: { viewState.pendingDeleteRing != nil },
+                set: { if !$0 { viewState.pendingDeleteRing = nil } }
+            )
+        ) {
+            Button("Delete Ring", role: .destructive) {
+                if let ring = viewState.pendingDeleteRing {
+                    model.deleteRing(ringID: ring.id, onPage: selectedPage.id)
+                }
+                viewState.pendingDeleteRing = nil
+            }
+            Button("Cancel", role: .cancel) {
+                viewState.pendingDeleteRing = nil
+            }
+        } message: {
+            if let ring = viewState.pendingDeleteRing {
+                Text("This will remove “\(ring.name)” and its \(ring.items.count) launcher item(s) from Orbital. No real applications will be deleted from your Mac.")
+            }
+        }
+        .onAppear {
+            viewState.editingPageName = selectedPage.name
+        }
+        .onChange(of: model.selectedPageID) { _, _ in
+            viewState.editingPageName = selectedPage.name
+        }
+    }
+
+    // MARK: - Page Hierarchy Tree
+
+    private var pageTreeSidebar: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Pages & Folders")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+
+            Divider()
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(model.flattenedPages, id: \.page.id) { entry in
+                        let isSelected = entry.page.id == selectedPage.id
+                        Button {
+                            model.selectedPageID = entry.page.id
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: entry.depth == 0 ? "circle.circle.fill" : (entry.page.symbolName ?? "folder.fill"))
+                                    .foregroundStyle(isSelected ? .white : (entry.depth == 0 ? .accentColor : .blue))
+                                    .frame(width: 16)
+                                Text(entry.page.name)
+                                    .lineLimit(1)
+                                    .foregroundStyle(isSelected ? .white : .primary)
+                                Spacer(minLength: 4)
+                                Text("\(entry.page.directItemCount)")
+                                    .font(.caption2)
+                                    .foregroundStyle(isSelected ? .white.opacity(0.85) : .secondary)
+                            }
+                            .padding(.leading, CGFloat(entry.depth) * 14 + 8)
+                            .padding(.trailing, 8)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .fill(isSelected ? Color.accentColor : Color.clear)
+                            )
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .onDrop(of: [.plainText], isTargeted: nil) { providers in
+                            handleDropOntoFolder(providers: providers, targetPageID: entry.page.id)
+                        }
+                    }
+                }
+                .padding(8)
+            }
+
+            Divider()
+
+            Text("Drag items onto rings or folders to move them.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .padding(10)
+        }
+    }
+
+    // MARK: - Ring & Item Editor
+
+    private var ringAndItemEditor: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // Header for current page / folder
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    if isEditingRoot {
+                        Label("Root Launcher Page", systemImage: "circle.circle.fill")
+                            .font(.headline)
+                            .lineLimit(1)
+                            .layoutPriority(1)
+                    } else {
+                        Button {
+                            if let parent = findParentPageID(of: selectedPage.id, in: model.configuration.root) {
+                                model.selectedPageID = parent
+                            } else {
+                                model.selectedPageID = model.configuration.root.id
+                            }
+                        } label: {
+                            Image(systemName: "chevron.backward")
+                        }
+                        .help("Back to parent page")
+                        .fixedSize()
+
+                        TextField("Folder Name", text: $viewState.editingPageName)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(minWidth: 110, maxWidth: 200)
+                            .onSubmit {
+                                model.renamePage(pageID: selectedPage.id, to: viewState.editingPageName)
+                            }
+
+                        Button("Rename") {
+                            model.renamePage(pageID: selectedPage.id, to: viewState.editingPageName)
+                        }
+                        .disabled(viewState.editingPageName.trimmingCharacters(in: .whitespacesAndNewlines) == selectedPage.name)
+                        .fixedSize()
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        model.addRing(toPage: selectedPage.id)
+                    } label: {
+                        Label("Add Ring", systemImage: "plus.circle")
+                    }
+                    .fixedSize()
+                }
+
+                // Folder icon customization bar (when editing a folder)
+                if !isEditingRoot {
+                    HStack(spacing: 10) {
+                        Image(nsImage: model.iconCache.folderIcon(for: selectedPage))
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: 26, height: 26)
+
+                        Button {
+                            viewState.iconSearchQuery = ""
+                            viewState.showFolderIconPopover = true
+                        } label: {
+                            let labelText = selectedPage.customIconFilename != nil
+                                ? "Custom Image"
+                                : OrbitalSymbols.label(forSymbol: selectedPage.symbolName)
+                            Label("Icon: \(labelText)…", systemImage: "square.grid.2x2")
+                        }
+                        .controlSize(.small)
+                        .popover(isPresented: $viewState.showFolderIconPopover, arrowEdge: .bottom) {
+                            FolderIconPickerGridView(
+                                selectedSymbol: selectedPage.customIconFilename == nil ? (selectedPage.symbolName ?? "folder.fill") : "",
+                                searchQuery: $viewState.iconSearchQuery,
+                                onSelect: { sym in
+                                    model.setFolderSymbol(pageID: selectedPage.id, symbolName: sym)
+                                    viewState.showFolderIconPopover = false
+                                }
+                            )
+                            .frame(width: 390, height: 370)
+                        }
+
+                        Button("Custom Image…") {
+                            chooseCustomFolderIcon(for: selectedPage.id)
+                        }
+                        .controlSize(.small)
+
+                        if selectedPage.customIconFilename != nil {
+                            Button("Clear Custom") {
+                                model.clearCustomFolderIcon(pageID: selectedPage.id)
+                            }
+                            .controlSize(.small)
+                        }
+                        Spacer()
+                    }
+                }
+
+                if let error = model.lastErrorMessage {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
+            .padding(12)
+
+            Divider()
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    if selectedPage.rings.isEmpty {
+                        VStack(spacing: 8) {
+                            Text("This page has no rings.")
+                                .font(.headline)
+                            Text("Click Add Ring to create an inner ring and add applications or folders.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(32)
+                    } else {
+                        ForEach(Array(selectedPage.rings.enumerated()), id: \.element.id) { ringIndex, ring in
+                            ringCard(ring: ring, index: ringIndex, totalCount: selectedPage.rings.count)
+                        }
+                    }
+                }
+                .padding(12)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func ringCard(ring: OrbitalRing, index: Int, totalCount: Int) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Text("#\(index + 1)")
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.secondary.opacity(0.14))
+                    .clipShape(Capsule())
+                    .fixedSize()
+
+                if viewState.renamingRingID == ring.id {
+                    TextField("Ring Name", text: $viewState.renamingRingText)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(minWidth: 100, maxWidth: 170)
+                        .onSubmit {
+                            model.renameRing(ringID: ring.id, onPage: selectedPage.id, to: viewState.renamingRingText)
+                            viewState.renamingRingID = nil
+                        }
+                    Button("Save") {
+                        model.renameRing(ringID: ring.id, onPage: selectedPage.id, to: viewState.renamingRingText)
+                        viewState.renamingRingID = nil
+                    }
+                    .controlSize(.small)
+                    .fixedSize()
+                } else {
+                    Text(ring.name)
+                        .font(.headline)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .layoutPriority(1)
+                    Button {
+                        viewState.renamingRingID = ring.id
+                        viewState.renamingRingText = ring.name
+                    } label: {
+                        Image(systemName: "pencil")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Rename ring")
+                    .fixedSize()
+                }
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 4) {
+                    // Ring ordering (inner -> outer)
+                    Button {
+                        model.moveRing(onPage: selectedPage.id, from: index, by: -1)
+                    } label: {
+                        Image(systemName: "arrow.up")
+                    }
+                    .disabled(index == 0)
+                    .controlSize(.small)
+                    .help("Move ring inward")
+
+                    Button {
+                        model.moveRing(onPage: selectedPage.id, from: index, by: 1)
+                    } label: {
+                        Image(systemName: "arrow.down")
+                    }
+                    .disabled(index >= totalCount - 1)
+                    .controlSize(.small)
+                    .help("Move ring outward")
+
+                    Button {
+                        if viewState.expandedRingSettings.contains(ring.id) {
+                            viewState.expandedRingSettings.remove(ring.id)
+                        } else {
+                            viewState.expandedRingSettings.insert(ring.id)
+                        }
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                    }
+                    .controlSize(.small)
+                    .help("Per-ring geometry overrides")
+
+                    Button(role: .destructive) {
+                        if ring.items.isEmpty {
+                            model.deleteRing(ringID: ring.id, onPage: selectedPage.id)
+                        } else {
+                            viewState.pendingDeleteRing = ring
+                        }
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .controlSize(.small)
+                    .help("Delete ring")
+                }
+                .fixedSize()
+            }
+
+            if viewState.expandedRingSettings.contains(ring.id) {
+                ringOverrideEditor(ring: ring)
+            }
+
+            // Items list inside ring
+            if ring.items.isEmpty {
+                Text("Empty ring — add an app or folder, or drop an item here.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(Color.secondary.opacity(0.06))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+            } else {
+                VStack(spacing: 4) {
+                    ForEach(Array(ring.items.enumerated()), id: \.element.id) { itemIndex, item in
+                        itemRow(item: item, ring: ring, itemIndex: itemIndex)
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    viewState.appPickerTargetRingID = ring.id
+                } label: {
+                    Label("Add App…", systemImage: "app.badge.plus")
+                }
+                .controlSize(.small)
+
+                Button {
+                    viewState.newFolderName = ""
+                    viewState.newFolderSymbol = "folder.fill"
+                    viewState.iconSearchQuery = ""
+                    viewState.newFolderTargetRingID = ring.id
+                } label: {
+                    Label("New Folder…", systemImage: "folder.badge.plus")
+                }
+                .controlSize(.small)
+
+                Spacer()
+                Text("\(ring.items.count) item\(ring.items.count == 1 ? "" : "s")")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(12)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(Color.secondary.opacity(0.18), lineWidth: 1)
+        )
+        .onDrop(of: [.plainText], isTargeted: nil) { providers in
+            handleDropOntoRing(providers: providers, targetRingID: ring.id, insertIndex: nil)
+        }
+    }
+
+    @ViewBuilder
+    private func itemRow(item: OrbitalItem, ring: OrbitalRing, itemIndex: Int) -> some View {
+        let resolution: ApplicationResolution? = {
+            if case .application(let ref) = item.kind {
+                return model.applicationService.resolve(ref)
+            }
+            return nil
+        }()
+        let isMissing = (resolution?.isAvailable == false)
+
+        HStack(spacing: 8) {
+            Image(systemName: "line.3.horizontal")
+                .foregroundStyle(.tertiary)
+                .font(.caption)
+                .fixedSize()
+
+            Image(nsImage: model.iconCache.icon(for: item))
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 24, height: 24)
+                .fixedSize()
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(item.displayName)
+                        .font(.body)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .layoutPriority(1)
+
+                    if item.isFolder {
+                        Text("Folder")
+                            .font(.caption2.weight(.medium))
+                            .lineLimit(1)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.blue.opacity(0.16))
+                            .foregroundStyle(.blue)
+                            .clipShape(Capsule())
+                            .fixedSize()
+                    } else if isMissing {
+                        Text("Missing")
+                            .font(.caption2.weight(.medium))
+                            .lineLimit(1)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.orange.opacity(0.20))
+                            .foregroundStyle(.orange)
+                            .clipShape(Capsule())
+                            .fixedSize()
+                    }
+                }
+
+                if case .application(let ref) = item.kind {
+                    Text(ref.path)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                } else if case .folder(let folderPage) = item.kind {
+                    Text("\(folderPage.rings.count) ring\(folderPage.rings.count == 1 ? "" : "s") · \(folderPage.directItemCount) item\(folderPage.directItemCount == 1 ? "" : "s")")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            .layoutPriority(1)
+
+            HStack(spacing: 4) {
+                if isMissing {
+                    Button("Repair…") {
+                        if let replacement = model.applicationService.chooseApplicationViaPanel() {
+                            model.repairApplicationItem(itemID: item.id, with: replacement)
+                        }
+                    }
+                    .controlSize(.small)
+                    .fixedSize()
+                }
+
+                if case .folder(let folderPage) = item.kind {
+                    Button {
+                        model.selectedPageID = folderPage.id
+                    } label: {
+                        Image(systemName: "chevron.right.circle")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Open folder")
+                }
+
+                Button {
+                    model.reorderItem(itemID: item.id, inRing: ring.id, onPage: selectedPage.id, by: -1)
+                } label: {
+                    Image(systemName: "chevron.up")
+                }
+                .buttonStyle(.borderless)
+                .disabled(itemIndex == 0)
+                .help("Move earlier on ring")
+
+                Button {
+                    model.reorderItem(itemID: item.id, inRing: ring.id, onPage: selectedPage.id, by: 1)
+                } label: {
+                    Image(systemName: "chevron.down")
+                }
+                .buttonStyle(.borderless)
+                .disabled(itemIndex >= ring.items.count - 1)
+                .help("Move later on ring")
+
+                Menu {
+                    if case .folder(let folderPage) = item.kind {
+                        Button("Open Folder") {
+                            model.selectedPageID = folderPage.id
+                        }
+                        Divider()
+                    }
+                    if selectedPage.rings.count > 1 {
+                        Menu("Move to Ring") {
+                            ForEach(selectedPage.rings) { destRing in
+                                if destRing.id != ring.id {
+                                    Button(destRing.name) {
+                                        model.moveItem(itemID: item.id, toPage: selectedPage.id, ringID: destRing.id)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Menu("Move to Page / Folder") {
+                        ForEach(model.flattenedPages, id: \.page.id) { entry in
+                            if entry.page.id != selectedPage.id {
+                                Button(String(repeating: "  ", count: entry.depth) + entry.page.name) {
+                                    model.moveItem(itemID: item.id, intoFolderPage: entry.page.id)
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "arrow.right.square")
+                }
+                .menuStyle(.borderlessButton)
+                .frame(width: 20)
+                .help("Move item to another ring or folder")
+
+                Button(role: .destructive) {
+                    if case .folder(let folderPage) = item.kind, !folderPage.isEmpty {
+                        viewState.pendingDeleteItem = item
+                    } else {
+                        model.deleteItem(itemID: item.id)
+                    }
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .help("Remove from Orbital")
+            }
+            .fixedSize()
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(Color(nsColor: .windowBackgroundColor).opacity(0.65))
+        .clipShape(RoundedRectangle(cornerRadius: 7))
+        .onTapGesture(count: 2) {
+            if case .folder(let folderPage) = item.kind {
+                model.selectedPageID = folderPage.id
+            }
+        }
+        .onDrag {
+            NSItemProvider(object: item.id.uuidString as NSString)
+        }
+        .onDrop(of: [.plainText], isTargeted: nil) { providers in
+            handleDropOntoRing(providers: providers, targetRingID: ring.id, insertIndex: itemIndex)
+        }
+    }
+
+    @ViewBuilder
+    private func ringOverrideEditor(ring: OrbitalRing) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Per-Ring Overrides")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Reset to Auto") {
+                    model.updateRingOverrides(
+                        ringID: ring.id,
+                        onPage: selectedPage.id,
+                        iconSize: nil,
+                        radius: nil,
+                        spacing: nil,
+                        startAngle: nil
+                    )
+                }
+                .controlSize(.mini)
+            }
+
+            HStack {
+                Toggle("Icon Size", isOn: Binding(
+                    get: { ring.iconSizeOverride != nil },
+                    set: { enabled in
+                        model.updateRingOverrides(
+                            ringID: ring.id,
+                            onPage: selectedPage.id,
+                            iconSize: enabled ? model.configuration.appearance.iconSize : nil,
+                            radius: ring.radiusOverride,
+                            spacing: ring.minimumItemSpacingOverride,
+                            startAngle: ring.startingAngleDegreesOverride
+                        )
+                    }
+                ))
+                .frame(width: 110, alignment: .leading)
+                if let iconVal = ring.iconSizeOverride {
+                    Slider(
+                        value: Binding(
+                            get: { iconVal },
+                            set: { v in
+                                model.updateRingOverrides(
+                                    ringID: ring.id,
+                                    onPage: selectedPage.id,
+                                    iconSize: v.rounded(),
+                                    radius: ring.radiusOverride,
+                                    spacing: ring.minimumItemSpacingOverride,
+                                    startAngle: ring.startingAngleDegreesOverride
+                                )
+                            }
+                        ),
+                        in: AppearanceConfiguration.iconSizeRange
+                    )
+                    Text("\(Int(iconVal)) pt").font(.caption.monospacedDigit()).frame(width: 42, alignment: .trailing)
+                } else {
+                    Text("Auto (\(Int(model.configuration.appearance.iconSize)) pt)").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+
+            HStack {
+                Toggle("Radius", isOn: Binding(
+                    get: { ring.radiusOverride != nil },
+                    set: { enabled in
+                        model.updateRingOverrides(
+                            ringID: ring.id,
+                            onPage: selectedPage.id,
+                            iconSize: ring.iconSizeOverride,
+                            radius: enabled ? 120 : nil,
+                            spacing: ring.minimumItemSpacingOverride,
+                            startAngle: ring.startingAngleDegreesOverride
+                        )
+                    }
+                ))
+                .frame(width: 110, alignment: .leading)
+                if let radVal = ring.radiusOverride {
+                    Slider(
+                        value: Binding(
+                            get: { radVal },
+                            set: { v in
+                                model.updateRingOverrides(
+                                    ringID: ring.id,
+                                    onPage: selectedPage.id,
+                                    iconSize: ring.iconSizeOverride,
+                                    radius: v.rounded(),
+                                    spacing: ring.minimumItemSpacingOverride,
+                                    startAngle: ring.startingAngleDegreesOverride
+                                )
+                            }
+                        ),
+                        in: 60...420
+                    )
+                    Text("\(Int(radVal)) pt").font(.caption.monospacedDigit()).frame(width: 42, alignment: .trailing)
+                } else {
+                    Text("Auto (non-overlapping)").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+
+            HStack {
+                Toggle("Start Angle", isOn: Binding(
+                    get: { ring.startingAngleDegreesOverride != nil },
+                    set: { enabled in
+                        model.updateRingOverrides(
+                            ringID: ring.id,
+                            onPage: selectedPage.id,
+                            iconSize: ring.iconSizeOverride,
+                            radius: ring.radiusOverride,
+                            spacing: ring.minimumItemSpacingOverride,
+                            startAngle: enabled ? model.configuration.appearance.startingAngleDegrees : nil
+                        )
+                    }
+                ))
+                .frame(width: 110, alignment: .leading)
+                if let angleVal = ring.startingAngleDegreesOverride {
+                    Slider(
+                        value: Binding(
+                            get: { angleVal },
+                            set: { v in
+                                model.updateRingOverrides(
+                                    ringID: ring.id,
+                                    onPage: selectedPage.id,
+                                    iconSize: ring.iconSizeOverride,
+                                    radius: ring.radiusOverride,
+                                    spacing: ring.minimumItemSpacingOverride,
+                                    startAngle: v.rounded()
+                                )
+                            }
+                        ),
+                        in: -180...180
+                    )
+                    Text("\(Int(angleVal))°").font(.caption.monospacedDigit()).frame(width: 42, alignment: .trailing)
+                } else {
+                    Text("Auto (\(Int(model.configuration.appearance.startingAngleDegrees))°)").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(10)
+        .background(Color.secondary.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var newFolderSheet: some View {
+        let previewPage = OrbitalPage(
+            name: viewState.newFolderName.isEmpty ? "Folder" : viewState.newFolderName,
+            rings: [],
+            symbolName: viewState.newFolderSymbol
+        )
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                Image(nsImage: OrbitalSymbols.makeFolderIcon(page: previewPage, customImage: nil, targetSize: 64))
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 44, height: 44)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("New Virtual Folder")
+                        .font(.headline)
+                    TextField("Folder name (e.g. Social, Development, Video)", text: $viewState.newFolderName)
+                        .textFieldStyle(.roundedBorder)
+                }
+            }
+
+            Divider()
+
+            FolderIconPickerGridView(
+                selectedSymbol: viewState.newFolderSymbol,
+                searchQuery: $viewState.iconSearchQuery,
+                onSelect: { sym in
+                    viewState.newFolderSymbol = sym
+                }
+            )
+            .frame(height: 310)
+
+            Divider()
+
+            HStack {
+                Text("Selected: \(OrbitalSymbols.label(forSymbol: viewState.newFolderSymbol))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Cancel") {
+                    viewState.newFolderTargetRingID = nil
+                }
+                .keyboardShortcut(.cancelAction)
+                Button("Create Folder") {
+                    if let ringID = viewState.newFolderTargetRingID {
+                        _ = model.addFolder(named: viewState.newFolderName, symbolName: viewState.newFolderSymbol, toRing: ringID, onPage: selectedPage.id)
+                    }
+                    viewState.newFolderTargetRingID = nil
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(viewState.newFolderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(18)
+        .frame(width: 450)
+    }
+
+    // MARK: - Helpers
+
+    private func chooseCustomFolderIcon(for pageID: UUID) {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Folder Icon Image"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.png, .jpeg, .icns, .tiff]
+        if panel.runModal() == .OK, let url = panel.url {
+            model.importCustomFolderIcon(pageID: pageID, from: url)
+        }
+    }
+
+    private func handleDropOntoRing(providers: [NSItemProvider], targetRingID: UUID, insertIndex: Int?) -> Bool {
+        guard let provider = providers.first, provider.canLoadObject(ofClass: NSString.self) else { return false }
+        let targetPageID = selectedPage.id
+        _ = provider.loadObject(ofClass: NSString.self) { object, _ in
+            guard let ns = object as? NSString, let itemID = UUID(uuidString: ns as String) else { return }
+            Task { @MainActor in
+                model.moveItem(itemID: itemID, toPage: targetPageID, ringID: targetRingID, at: insertIndex)
+            }
+        }
+        return true
+    }
+
+    private func handleDropOntoFolder(providers: [NSItemProvider], targetPageID: UUID) -> Bool {
+        guard let provider = providers.first, provider.canLoadObject(ofClass: NSString.self) else { return false }
+        _ = provider.loadObject(ofClass: NSString.self) { object, _ in
+            guard let ns = object as? NSString, let itemID = UUID(uuidString: ns as String) else { return }
+            Task { @MainActor in
+                model.moveItem(itemID: itemID, intoFolderPage: targetPageID)
+            }
+        }
+        return true
+    }
+
+    private func findParentPageID(of targetID: UUID, in current: OrbitalPage) -> UUID? {
+        for ring in current.rings {
+            for item in ring.items {
+                if case .folder(let child) = item.kind {
+                    if child.id == targetID { return current.id }
+                    if let found = findParentPageID(of: targetID, in: child) {
+                        return found
+                    }
+                }
+            }
+        }
+        return nil
+    }
+}
+
+/// Searchable, categorized grid picker displaying all built-in virtual folder icons.
+private struct FolderIconPickerGridView: View {
+    let selectedSymbol: String
+    @Binding var searchQuery: String
+    let onSelect: (String) -> Void
+
+    private var filteredCategories: [FolderIconCategory] {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return OrbitalSymbols.folderIconCategories }
+        return OrbitalSymbols.folderIconCategories.compactMap { category in
+            let matchesTitle = category.title.localizedCaseInsensitiveContains(q)
+            let presets = matchesTitle
+                ? category.presets
+                : category.presets.filter {
+                    $0.label.localizedCaseInsensitiveContains(q)
+                        || $0.keywords.localizedCaseInsensitiveContains(q)
+                        || $0.symbolName.localizedCaseInsensitiveContains(q)
+                }
+            guard !presets.isEmpty else { return nil }
+            return FolderIconCategory(
+                title: category.title,
+                topColor: category.topColor,
+                bottomColor: category.bottomColor,
+                presets: presets
+            )
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("Search icons (e.g. social, dev, video, music)…", text: $searchQuery)
+                    .textFieldStyle(.plain)
+                if !searchQuery.isEmpty {
+                    Button {
+                        searchQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(7)
+            .background(Color(nsColor: .controlBackgroundColor))
+            .clipShape(RoundedRectangle(cornerRadius: 7))
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    if filteredCategories.isEmpty {
+                        Text("No matching folder icons")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.vertical, 24)
+                    } else {
+                        ForEach(filteredCategories) { category in
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(category.title)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+
+                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 42, maximum: 48), spacing: 6)], spacing: 6) {
+                                    ForEach(category.presets) { preset in
+                                        let isSelected = preset.symbolName == selectedSymbol
+                                        let tintColor = Color(
+                                            red: Double(category.topColor.0),
+                                            green: Double(category.topColor.1),
+                                            blue: Double(category.topColor.2)
+                                        )
+                                        Button {
+                                            onSelect(preset.symbolName)
+                                        } label: {
+                                            ZStack {
+                                                RoundedRectangle(cornerRadius: 8)
+                                                    .fill(isSelected ? tintColor.opacity(0.28) : Color.secondary.opacity(0.08))
+                                                    .overlay(
+                                                        RoundedRectangle(cornerRadius: 8)
+                                                            .stroke(isSelected ? tintColor : Color.clear, lineWidth: 1.5)
+                                                    )
+                                                Image(systemName: preset.symbolName)
+                                                    .font(.system(size: 16, weight: .semibold))
+                                                    .foregroundStyle(isSelected ? tintColor : .primary)
+                                            }
+                                            .frame(width: 42, height: 36)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help("\(preset.label) (\(category.title))")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+        }
+        .padding(10)
+    }
+}

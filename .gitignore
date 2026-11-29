@@ -1,0 +1,54 @@
+# Build output, temporary files, compiler caches and generated garbage
+/.build/
+/dist/
+/build/
+/out/
+/DerivedData/
+**/tmp/
+**/temp/
+**/.tmp/
+**/.cache/
+**/.swiftpm/
+**/.module-cache/
+**/ModuleCache.noindex/
+
+# Compiled artifacts and debug output
+*.app/
+*.dSYM/
+*.o
+*.a
+*.dylib
+*.swiftmodule
+*.swiftdoc
+*.swiftsourceinfo
+*.swiftinterface
+*.pcm
+*.profraw
+*.profdata
+*.dia
+*.log
+*.tmp
+*.temp
+*.swp
+*.swo
+*.xcresult/
+*.xcuserstate
+xcuserdata/
+
+# macOS/editor files
+.DS_Store
+.AppleDouble
+._*
+*.orig
+*.bak
+
+# Local runtime state, credentials and user configuration
+/.local/
+/.runtime/
+/config.local.json
+/.env
+/.env.*
+!/.env.example
+
+# Local development plan (never commit)
+/DEVELOPMENT_PLAN.md
