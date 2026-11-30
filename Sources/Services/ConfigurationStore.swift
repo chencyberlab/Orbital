@@ -406,6 +406,7 @@ public final class ConfigurationStore: @unchecked Sendable {
         let backupURL = timestampedBackupURL(prefix: "config.corrupted")
         do {
             try fileManager.moveItem(at: configFileURL, to: backupURL)
+            pruneRecoveryBackups(prefix: "config.corrupted")
             return backupURL.path
         } catch {
             return nil
@@ -416,9 +417,26 @@ public final class ConfigurationStore: @unchecked Sendable {
         let backupURL = timestampedBackupURL(prefix: prefix)
         do {
             try fileManager.copyItem(at: configFileURL, to: backupURL)
+            pruneRecoveryBackups(prefix: prefix)
             return backupURL.path
         } catch {
             return nil
+        }
+    }
+
+    /// How many automatic recovery copies of each kind (`config.corrupted-*`, `config.before-repair-*`) to keep.
+    public static let maxRecoveryBackupsPerKind = 5
+
+    /// Keeps disk usage bounded: deletes all but the newest `maxRecoveryBackupsPerKind` automatic recovery
+    /// copies with `prefix`. Names embed a fixed-width timestamp, so lexical order is chronological.
+    func pruneRecoveryBackups(prefix: String) {
+        guard let names = try? fileManager.contentsOfDirectory(atPath: configDirectory.path) else { return }
+        let backups = names
+            .filter { $0.hasPrefix(prefix + "-") && $0.hasSuffix(".json") }
+            .sorted()
+        guard backups.count > Self.maxRecoveryBackupsPerKind else { return }
+        for name in backups.dropLast(Self.maxRecoveryBackupsPerKind) {
+            try? fileManager.removeItem(at: configDirectory.appendingPathComponent(name, isDirectory: false))
         }
     }
 

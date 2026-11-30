@@ -67,6 +67,8 @@ public struct SettingsRootView: View {
             shortcutSection
         case .ringsAndFolders:
             RingsFoldersEditorView(model: model)
+        case .widgets:
+            WidgetsSettingsView(model: model)
         case .appearance:
             appearanceSection
         case .backup:
@@ -205,7 +207,7 @@ public struct SettingsRootView: View {
                 onNavigateBack: {}
             )
             .padding(14)
-            .frame(minWidth: 280, idealWidth: 330, maxWidth: 380)
+            .frame(minWidth: 300, idealWidth: 360, maxWidth: 440)
         }
     }
 
@@ -317,6 +319,25 @@ public struct SettingsRootView: View {
                     Text(String(format: "%.2fx", appearance.hoverScale))
                         .font(.callout.monospacedDigit())
                         .frame(width: 52, alignment: .trailing)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Picker("Folder Size", selection: Binding(
+                        get: { appearance.folderSizing },
+                        set: { v in model.mutateConfiguration(actionName: "Change Folder Size") { $0.appearance.folderSizing = v } }
+                    )) {
+                        ForEach(FolderSizing.allCases) { sizing in
+                            Text(sizing.displayName).tag(sizing)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    Text(appearance.folderSizing == .matchMainRing
+                         ? "Folders open at the main ring's size, with icons on the same rings. A folder with more apps than fits still grows."
+                         : "Each folder is sized to its own apps, so small folders open as a smaller ring.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 

@@ -10,6 +10,7 @@ enum OrbitalTestEntry {
 
         Task { @MainActor in
             runRingLayoutEngineTests()
+            runFolderSizingTests()
             runFolderNavigatorTests()
             runConfigurationStoreTests()
             runLauncherStateMachineTests()
@@ -17,6 +18,8 @@ enum OrbitalTestEntry {
             runLauncherInteractionTests()
             await runSettingsModelTests()
             await runPolishFeatureTests()
+            await runWidgetFeatureTests()
+            await runWidgetHardeningTests()
             TestRunner.shared.finishAndExit()
         }
 

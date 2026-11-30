@@ -9,10 +9,15 @@ public final class LauncherRadialView: NSView {
     public var onCenterControlActivated: (() -> Void)?
     public var onClickOutsideDisc: (() -> Void)?
     public var onRequestEditSettings: (() -> Void)?
+    public var onWidgetAction: ((WidgetAction) -> Void)?
     /// Supplies the right-click menu for an item (nil = no menu).
     public var contextMenuProvider: ((OrbitalItem) -> NSMenu?)?
 
     private var currentLayout: PageLayoutResult?
+    private var currentWingLayout: WidgetWingLayout?
+    /// Cache key + image for the unified ring/wing vibrancy mask, so re-opening with unchanged geometry
+    /// reuses the rendered mask instead of rasterising a new full-size bitmap every time.
+    private var unifiedMaskCache: (key: UnifiedMaskKey, image: NSImage)?
     private var currentAppearance: AppearanceConfiguration = .default
     private var showTooltips: Bool = true
     private var isAtRoot: Bool = true
@@ -41,12 +46,14 @@ public final class LauncherRadialView: NSView {
     private let shadowLayer = CALayer()
     private let backdropView = NSVisualEffectView()
     private let solidBackdropView = FlippedView()
+    private let chromeOverlayView = FlippedView()
     private let ringGuidesLayer = CAShapeLayer()
     private let outerBorderLayer = CAShapeLayer()
     private let innerBorderLayer = CAShapeLayer()
     private let solidBackdropMaskLayer = CAShapeLayer()
     private var activePageContainer = FlippedView()
     private var outgoingPageContainers: [NSView] = []
+    private let widgetWingView = LauncherWidgetWingView()
     private let centerButton = LauncherCenterButton()
     private let tooltipView = PillLabelView()
     private let emptyStateStack = FlippedView()
@@ -98,22 +105,35 @@ public final class LauncherRadialView: NSView {
         solidBackdropView.isHidden = true
         rootContainer.addSubview(solidBackdropView)
 
+        // Dedicated layer-backed chrome overlay above the backdrop views so borders, separator arc,
+        // and ring guides maintain deterministic z-order above `solidBackdropView` and `backdropView`.
+        chromeOverlayView.wantsLayer = true
+        chromeOverlayView.layer?.masksToBounds = false
+        chromeOverlayView.isInteractive = false
+        rootContainer.addSubview(chromeOverlayView)
+
         // Subtle concentric ring guide tracks and circular edge hairlines (outer + inner hole rim)
         ringGuidesLayer.fillColor = nil
         ringGuidesLayer.lineWidth = 1.0
-        rootContainer.layer?.addSublayer(ringGuidesLayer)
+        chromeOverlayView.layer?.addSublayer(ringGuidesLayer)
 
         outerBorderLayer.fillColor = nil
         outerBorderLayer.lineWidth = 1.0
-        rootContainer.layer?.addSublayer(outerBorderLayer)
+        chromeOverlayView.layer?.addSublayer(outerBorderLayer)
 
         innerBorderLayer.fillColor = nil
         innerBorderLayer.lineWidth = 1.0
-        rootContainer.layer?.addSublayer(innerBorderLayer)
+        chromeOverlayView.layer?.addSublayer(innerBorderLayer)
 
         activePageContainer.wantsLayer = true
         activePageContainer.layer?.masksToBounds = false
         rootContainer.addSubview(activePageContainer)
+
+        widgetWingView.isHidden = true
+        widgetWingView.onWidgetAction = { [weak self] action in
+            self?.onWidgetAction?(action)
+        }
+        rootContainer.addSubview(widgetWingView)
 
         // Empty state & fit warning overlays
         emptyStateStack.wantsLayer = true
@@ -181,6 +201,8 @@ public final class LauncherRadialView: NSView {
         ringGuidesLayer.strokeColor = (effectiveDark
             ? NSColor.white.withAlphaComponent(0.10)
             : NSColor.black.withAlphaComponent(0.08)).cgColor
+
+        // Same subtle hairline rim with or without side widgets.
         let rimStroke = (effectiveDark
             ? NSColor.white.withAlphaComponent(0.18)
             : NSColor.black.withAlphaComponent(0.12)).cgColor
@@ -205,9 +227,13 @@ public final class LauncherRadialView: NSView {
         iconCache: IconCache,
         applicationService: ApplicationService,
         magneticSelection: Bool = true,
-        breadcrumbTitle: String? = nil
+        breadcrumbTitle: String? = nil,
+        widgets: WidgetConfiguration = .default,
+        wingLayout: WidgetWingLayout? = nil,
+        telemetry: SystemTelemetrySnapshot = .placeholder
     ) {
         self.currentLayout = layout
+        self.currentWingLayout = wingLayout
         self.showTooltips = showTooltips
         self.isAtRoot = isAtRoot
         self.currentFolderTitle = isAtRoot ? nil : page.name
@@ -217,7 +243,7 @@ public final class LauncherRadialView: NSView {
 
         clearOutgoingContainers()
         applyThemeAndAccessibility(appearance: appearance)
-        layoutBackdrop(for: layout)
+        layoutBackdrop(for: layout, telemetry: telemetry)
 
         let newContainer = buildPageContainer(
             layout: layout,
@@ -228,13 +254,19 @@ public final class LauncherRadialView: NSView {
         )
         activePageContainer.removeFromSuperview()
         activePageContainer = newContainer
-        rootContainer.addSubview(activePageContainer, positioned: .below, relativeTo: emptyStateStack)
+        rootContainer.addSubview(activePageContainer, positioned: .below, relativeTo: widgetWingView)
         targetItemView = nil
         backgroundPressTarget = nil
 
         updateOverlays(layout: layout, page: page, isAtRoot: isAtRoot)
         hideTooltip(animated: false)
         refreshHoverFromCurrentMouseLocation()
+    }
+
+    /// Updates live telemetry inside the side widget panel without touching the ring.
+    public func updateWidgetTelemetry(_ snapshot: SystemTelemetrySnapshot) {
+        guard currentWingLayout != nil else { return }
+        widgetWingView.updateTelemetry(snapshot)
     }
 
     // MARK: - Animations
@@ -247,6 +279,7 @@ public final class LauncherRadialView: NSView {
         CATransaction.setDisableActions(true)
         rootLayer.removeAllAnimations()
         removeItemEntranceAnimations(in: activePageContainer)
+        widgetWingView.removeEntranceAnimations()
         switch motion {
         case .disabled:
             rootLayer.opacity = 1.0
@@ -256,7 +289,7 @@ public final class LauncherRadialView: NSView {
             rootLayer.transform = CATransform3DIdentity
         case .full:
             rootLayer.opacity = 0.0
-            rootLayer.transform = Self.centeredScaleTransform(scale: entranceDiscScale, size: rootContainer.bounds.size)
+            rootLayer.transform = Self.scaleTransform(scale: entranceDiscScale, around: rootScaleAnchorPoint())
         }
         CATransaction.commit()
     }
@@ -280,12 +313,12 @@ public final class LauncherRadialView: NSView {
         let startOpacity = rootLayer.presentation()?.opacity ?? rootLayer.opacity
         let startTransform = rootLayer.presentation()?.transform ?? rootLayer.transform
         let startScale = currentLayerScale(rootLayer)
-        let size = rootContainer.bounds.size
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         rootLayer.removeAllAnimations()
         removeItemEntranceAnimations(in: activePageContainer)
+        widgetWingView.removeEntranceAnimations()
         CATransaction.commit()
         refreshHoverFromCurrentMouseLocation()
 
@@ -321,7 +354,7 @@ public final class LauncherRadialView: NSView {
             let isReversingClose = startOpacity > 0.05 && startScale > 0.1
             let fromTransform = isReversingClose
                 ? startTransform
-                : Self.centeredScaleTransform(scale: entranceDiscScale, size: size)
+                : Self.scaleTransform(scale: entranceDiscScale, around: rootScaleAnchorPoint())
             let timing = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0)
             // Re-opening during an exit animation just reverses the disc; only a fresh open blooms.
             let blooms = currentAppearance.entranceStyle == .bloom && !isReversingClose
@@ -350,6 +383,9 @@ public final class LauncherRadialView: NSView {
             rootLayer.add(scale, forKey: "orbital.open.scale")
             if blooms {
                 addBloomAnimations(in: activePageContainer)
+                if let wing = currentWingLayout {
+                    widgetWingView.addBloomEntranceAnimations(side: wing.side)
+                }
             }
 
             CATransaction.commit()
@@ -420,7 +456,6 @@ public final class LauncherRadialView: NSView {
 
         let startOpacity = rootLayer.presentation()?.opacity ?? rootLayer.opacity
         let startTransform = rootLayer.presentation()?.transform ?? rootLayer.transform
-        let size = rootContainer.bounds.size
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -455,7 +490,7 @@ public final class LauncherRadialView: NSView {
 
         case .full:
             let timing = CAMediaTimingFunction(controlPoints: 0.4, 0.0, 1.0, 1.0)
-            let targetTransform = Self.centeredScaleTransform(scale: 0.88, size: size)
+            let targetTransform = Self.scaleTransform(scale: 0.88, around: rootScaleAnchorPoint())
 
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -495,10 +530,14 @@ public final class LauncherRadialView: NSView {
         applicationService: ApplicationService,
         magneticSelection: Bool = true,
         breadcrumbTitle: String? = nil,
+        widgets: WidgetConfiguration = .default,
+        wingLayout: WidgetWingLayout? = nil,
+        telemetry: SystemTelemetrySnapshot = .placeholder,
         duration: CFTimeInterval = 0.21,
         completion: @escaping @MainActor () -> Void
     ) {
         self.currentLayout = layout
+        self.currentWingLayout = wingLayout
         self.showTooltips = showTooltips
         self.isAtRoot = isAtRoot
         self.currentFolderTitle = isAtRoot ? nil : page.name
@@ -508,7 +547,7 @@ public final class LauncherRadialView: NSView {
 
         hideTooltip(animated: false)
         applyThemeAndAccessibility(appearance: appearance)
-        layoutBackdrop(for: layout)
+        layoutBackdrop(for: layout, telemetry: telemetry)
 
         let outgoing = activePageContainer
         outgoing.isInteractive = false
@@ -516,9 +555,10 @@ public final class LauncherRadialView: NSView {
         // `layoutBackdrop` resized the root container to the incoming page; keep the outgoing page centered
         // on the same disc center instead of leaving it pinned to the top-left corner at its old size.
         let outgoingSize = outgoing.frame.size
+        let center = discCenter(for: layout)
         outgoing.setFrameOrigin(CGPoint(
-            x: ((layout.panelSize.width - outgoingSize.width) * 0.5).rounded(),
-            y: ((layout.panelSize.height - outgoingSize.height) * 0.5).rounded()
+            x: (center.x - outgoingSize.width * 0.5).rounded(),
+            y: (center.y - outgoingSize.height * 0.5).rounded()
         ))
 
         let incoming = buildPageContainer(
@@ -632,6 +672,7 @@ public final class LauncherRadialView: NSView {
 
     /// Resets layer transform/opacity cleanly when hidden.
     public func prepareForHiddenState() {
+        widgetWingView.resetInteractionState()
         targetItemView?.setTargetState(.none)
         targetItemView = nil
         backgroundPressTarget = nil
@@ -659,13 +700,20 @@ public final class LauncherRadialView: NSView {
             return warningBanner.hitTest(pagePoint)
         }
 
-        // Check circular donut silhouette: transparent outer corners AND the open center hole at Root dismiss on click.
-        let dist = hypot(pagePoint.x - layout.center.x, pagePoint.y - layout.center.y)
-        if dist > layout.outerDiscRadius {
-            return self
-        }
-        if isAtRoot && dist < innerHoleRadius(for: layout) {
-            return self
+        // Check silhouette: transparent outer corners AND the open center hole at Root dismiss on click.
+        let holeRadius = innerHoleRadius(for: layout)
+        if let wing = currentWingLayout {
+            if !wing.contains(point: pagePoint, holeRadius: holeRadius, isAtRoot: isAtRoot) {
+                return self
+            }
+        } else {
+            let dist = hypot(pagePoint.x - layout.center.x, pagePoint.y - layout.center.y)
+            if dist > layout.outerDiscRadius {
+                return self
+            }
+            if isAtRoot && dist < holeRadius {
+                return self
+            }
         }
 
         return super.hitTest(point)
@@ -674,10 +722,21 @@ public final class LauncherRadialView: NSView {
     public override func mouseDown(with event: NSEvent) {
         guard let layout = currentLayout else { return }
         let pagePoint = rootContainer.convert(event.locationInWindow, from: nil)
-        let dist = hypot(pagePoint.x - layout.center.x, pagePoint.y - layout.center.y)
-        if dist > layout.outerDiscRadius || (isAtRoot && dist < innerHoleRadius(for: layout)) {
-            onClickOutsideDisc?()
-            return
+        let holeRadius = innerHoleRadius(for: layout)
+        if let wing = currentWingLayout {
+            if !wing.contains(point: pagePoint, holeRadius: holeRadius, isAtRoot: isAtRoot) {
+                onClickOutsideDisc?()
+                return
+            }
+            if wing.isPointInWidgetArea(pagePoint) {
+                return
+            }
+        } else {
+            let dist = hypot(pagePoint.x - layout.center.x, pagePoint.y - layout.center.y)
+            if dist > layout.outerDiscRadius || (isAtRoot && dist < holeRadius) {
+                onClickOutsideDisc?()
+                return
+            }
         }
         // Magnetic selection: a click on the disc background presses the nearest (highlighted) item.
         if magneticSelection, let target = itemView(atPagePoint: pagePoint) {
@@ -708,7 +767,7 @@ public final class LauncherRadialView: NSView {
         guard let layout = currentLayout else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        rootContainer.setFrameOrigin(centeredRootOrigin(for: layout.panelSize))
+        rootContainer.setFrameOrigin(centeredRootOrigin(for: composedSize(for: layout)))
         CATransaction.commit()
     }
 
@@ -724,10 +783,21 @@ public final class LauncherRadialView: NSView {
     public override func rightMouseDown(with event: NSEvent) {
         guard let layout = currentLayout else { return }
         let pagePoint = rootContainer.convert(event.locationInWindow, from: nil)
-        let dist = hypot(pagePoint.x - layout.center.x, pagePoint.y - layout.center.y)
-        if dist > layout.outerDiscRadius || (isAtRoot && dist < innerHoleRadius(for: layout)) {
-            onClickOutsideDisc?()
-            return
+        let holeRadius = innerHoleRadius(for: layout)
+        if let wing = currentWingLayout {
+            if !wing.contains(point: pagePoint, holeRadius: holeRadius, isAtRoot: isAtRoot) {
+                onClickOutsideDisc?()
+                return
+            }
+            if wing.isPointInWidgetArea(pagePoint) {
+                return
+            }
+        } else {
+            let dist = hypot(pagePoint.x - layout.center.x, pagePoint.y - layout.center.y)
+            if dist > layout.outerDiscRadius || (isAtRoot && dist < holeRadius) {
+                onClickOutsideDisc?()
+                return
+            }
         }
         guard let target = itemView(atPagePoint: pagePoint),
               let menu = contextMenuProvider?(target.itemLayout.item) else {
@@ -740,61 +810,107 @@ public final class LauncherRadialView: NSView {
 
     // MARK: - Private Builders
 
-    private func layoutBackdrop(for layout: PageLayoutResult) {
-        let size = layout.panelSize
+    private func composedSize(for layout: PageLayoutResult) -> CGSize {
+        currentWingLayout?.composedSize ?? layout.panelSize
+    }
+
+    private func discOrigin(for layout: PageLayoutResult) -> CGPoint {
+        currentWingLayout?.discOrigin ?? .zero
+    }
+
+    private func discCenter(for layout: PageLayoutResult) -> CGPoint {
+        currentWingLayout?.discCenter ?? layout.center
+    }
+
+    private func layoutBackdrop(for layout: PageLayoutResult, telemetry: SystemTelemetrySnapshot) {
+        let size = composedSize(for: layout)
         let fullRect = CGRect(origin: .zero, size: size)
+        let center = discCenter(for: layout)
+        let holeRadius = innerHoleRadius(for: layout)
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
         rootContainer.layer?.transform = CATransform3DIdentity
-        // The disc is centered inside this view, which may be larger than the page while a folder
+        // The launcher surface is centered inside this view, which may be larger than the page while a folder
         // transition keeps the window at the larger of the two page sizes.
         rootContainer.frame = CGRect(origin: centeredRootOrigin(for: size), size: size)
+        chromeOverlayView.frame = fullRect
 
-        let discRect = CGRect(
-            x: layout.center.x - layout.outerDiscRadius,
-            y: layout.center.y - layout.outerDiscRadius,
-            width: layout.outerDiscRadius * 2,
-            height: layout.outerDiscRadius * 2
-        )
-        let holeRadius = innerHoleRadius(for: layout)
-        let localCenter = CGPoint(x: discRect.width * 0.5, y: discRect.height * 0.5)
+        if let wing = currentWingLayout {
+            let unifiedDonut = wing.donutSilhouettePath(holeRadius: holeRadius)
+            shadowLayer.frame = fullRect
+            shadowLayer.shadowPath = unifiedDonut
 
-        // Nonzero-winding donut shadowPath (outer CCW, inner CW) keeps the center hole transparent without a shadow blob.
-        let donutShadowPath = CGMutablePath()
-        donutShadowPath.addArc(center: localCenter, radius: layout.outerDiscRadius, startAngle: 0, endAngle: .pi * 2, clockwise: false)
-        donutShadowPath.closeSubpath()
-        donutShadowPath.addArc(center: localCenter, radius: holeRadius, startAngle: 0, endAngle: .pi * 2, clockwise: true)
-        donutShadowPath.closeSubpath()
+            backdropView.frame = fullRect
+            backdropView.layer?.cornerRadius = 0
+            backdropView.maskImage = unifiedMaskImage(for: wing, holeRadius: holeRadius, path: unifiedDonut)
 
-        shadowLayer.frame = discRect
-        shadowLayer.shadowPath = donutShadowPath
+            solidBackdropView.frame = fullRect
+            solidBackdropView.layer?.cornerRadius = 0
+            solidBackdropMaskLayer.frame = fullRect
+            solidBackdropMaskLayer.path = unifiedDonut
 
-        backdropView.frame = discRect
-        backdropView.layer?.cornerRadius = 0
-        backdropView.maskImage = Self.makeDonutMaskImage(outerDiameter: discRect.width, holeRadius: holeRadius)
+            outerBorderLayer.frame = fullRect
+            outerBorderLayer.path = wing.outerSilhouettePath(inset: 0.5)
 
-        solidBackdropView.frame = discRect
-        solidBackdropView.layer?.cornerRadius = 0
-        let solidMaskPath = CGMutablePath()
-        solidMaskPath.addEllipse(in: CGRect(origin: .zero, size: discRect.size))
-        solidMaskPath.addEllipse(in: CGRect(
-            x: localCenter.x - holeRadius,
-            y: localCenter.y - holeRadius,
-            width: holeRadius * 2,
-            height: holeRadius * 2
-        ))
-        solidBackdropMaskLayer.frame = CGRect(origin: .zero, size: discRect.size)
-        solidBackdropMaskLayer.path = solidMaskPath
+            widgetWingView.frame = fullRect
+            widgetWingView.isHidden = false
+            widgetWingView.configure(
+                wingLayout: wing,
+                isDark: isEffectiveDarkAppearance(),
+                accent: currentAppearance.accent.nsColor,
+                motionStyle: AccessibilitySupport.effectiveMotionStyle(for: currentAppearance),
+                snapshot: telemetry
+            )
+        } else {
+            let discRect = CGRect(
+                x: center.x - layout.outerDiscRadius,
+                y: center.y - layout.outerDiscRadius,
+                width: layout.outerDiscRadius * 2,
+                height: layout.outerDiscRadius * 2
+            )
+            let localCenter = CGPoint(x: discRect.width * 0.5, y: discRect.height * 0.5)
+
+            // Nonzero-winding donut shadowPath (outer CCW, inner CW) keeps the center hole transparent without a shadow blob.
+            let donutShadowPath = CGMutablePath()
+            donutShadowPath.addArc(center: localCenter, radius: layout.outerDiscRadius, startAngle: 0, endAngle: .pi * 2, clockwise: false)
+            donutShadowPath.closeSubpath()
+            donutShadowPath.addArc(center: localCenter, radius: holeRadius, startAngle: 0, endAngle: .pi * 2, clockwise: true)
+            donutShadowPath.closeSubpath()
+
+            shadowLayer.frame = discRect
+            shadowLayer.shadowPath = donutShadowPath
+
+            backdropView.frame = discRect
+            backdropView.layer?.cornerRadius = 0
+            backdropView.maskImage = Self.makeDonutMaskImage(outerDiameter: discRect.width, holeRadius: holeRadius)
+
+            solidBackdropView.frame = discRect
+            solidBackdropView.layer?.cornerRadius = 0
+            let solidMaskPath = CGMutablePath()
+            solidMaskPath.addEllipse(in: CGRect(origin: .zero, size: discRect.size))
+            solidMaskPath.addEllipse(in: CGRect(
+                x: localCenter.x - holeRadius,
+                y: localCenter.y - holeRadius,
+                width: holeRadius * 2,
+                height: holeRadius * 2
+            ))
+            solidBackdropMaskLayer.frame = CGRect(origin: .zero, size: discRect.size)
+            solidBackdropMaskLayer.path = solidMaskPath
+
+            outerBorderLayer.frame = fullRect
+            outerBorderLayer.path = CGPath(ellipseIn: discRect.insetBy(dx: 0.5, dy: 0.5), transform: nil)
+            widgetWingView.isHidden = true
+        }
 
         // Concentric ring guides (optional)
         let guidesPath = CGMutablePath()
         for ring in layout.rings where currentAppearance.showRingGuides {
             let r = ring.radius
             guidesPath.addEllipse(in: CGRect(
-                x: layout.center.x - r,
-                y: layout.center.y - r,
+                x: center.x - r,
+                y: center.y - r,
                 width: r * 2,
                 height: r * 2
             ))
@@ -802,12 +918,9 @@ public final class LauncherRadialView: NSView {
         ringGuidesLayer.frame = fullRect
         ringGuidesLayer.path = guidesPath
 
-        outerBorderLayer.frame = fullRect
-        outerBorderLayer.path = CGPath(ellipseIn: discRect.insetBy(dx: 0.5, dy: 0.5), transform: nil)
-
         let holeRect = CGRect(
-            x: layout.center.x - holeRadius,
-            y: layout.center.y - holeRadius,
+            x: center.x - holeRadius,
+            y: center.y - holeRadius,
             width: holeRadius * 2,
             height: holeRadius * 2
         )
@@ -824,7 +937,7 @@ public final class LauncherRadialView: NSView {
         iconCache: IconCache,
         applicationService: ApplicationService
     ) -> FlippedView {
-        let container = FlippedView(frame: CGRect(origin: .zero, size: layout.panelSize))
+        let container = FlippedView(frame: CGRect(origin: discOrigin(for: layout), size: layout.panelSize))
         container.wantsLayer = true
         container.layer?.masksToBounds = false
 
@@ -874,12 +987,16 @@ public final class LauncherRadialView: NSView {
 
     private func updateOverlays(layout: PageLayoutResult, page: OrbitalPage, isAtRoot: Bool) {
         let motion = AccessibilitySupport.effectiveMotionStyle(for: currentAppearance)
+        let origin = discOrigin(for: layout)
+        let center = discCenter(for: layout)
+        let centerControlRect = layout.centerControlFrame.offsetBy(dx: origin.x, dy: origin.y)
+
         if isAtRoot {
             // Keep the center completely open as a transparent hole at Root (clicking outside or in the hole dismisses).
             centerButton.isHidden = true
         } else {
             centerButton.isHidden = false
-            centerButton.frame = layout.centerControlFrame
+            centerButton.frame = centerControlRect
             centerButton.configure(
                 isAtRoot: false,
                 folderName: page.name,
@@ -903,10 +1020,10 @@ public final class LauncherRadialView: NSView {
 
             let stackW = max(label.frame.width, editBtn.frame.width) + 16
             let stackH = label.frame.height + editBtn.frame.height + 10
-            let yPos = layout.centerControlFrame.minY - stackH - 12
+            let yPos = centerControlRect.minY - stackH - 12
             emptyStateStack.frame = CGRect(
-                x: layout.center.x - stackW * 0.5,
-                y: max(18, yPos),
+                x: center.x - stackW * 0.5,
+                y: max(origin.y + 18, yPos),
                 width: stackW,
                 height: stackH
             )
@@ -925,8 +1042,8 @@ public final class LauncherRadialView: NSView {
             let maxW = min(layout.panelSize.width - 24, 300)
             let bannerSize = warningBanner.fittingSize(maxWidth: maxW)
             warningBanner.frame = CGRect(
-                x: layout.center.x - bannerSize.width * 0.5,
-                y: max(12, layout.panelSize.height - bannerSize.height - 14),
+                x: center.x - bannerSize.width * 0.5,
+                y: max(origin.y + 12, origin.y + layout.panelSize.height - bannerSize.height - 14),
                 width: bannerSize.width,
                 height: bannerSize.height
             )
@@ -998,8 +1115,12 @@ public final class LauncherRadialView: NSView {
         if !warningBanner.isHidden, warningBanner.frame.contains(pagePoint) {
             return nil
         }
+        if let wing = currentWingLayout, wing.isPointInWidgetArea(pagePoint) {
+            return nil
+        }
         let point = activePageContainer.convert(pagePoint, from: rootContainer)
-        let distanceFromCenter = hypot(pagePoint.x - layout.center.x, pagePoint.y - layout.center.y)
+        let center = discCenter(for: layout)
+        let distanceFromCenter = hypot(pagePoint.x - center.x, pagePoint.y - center.y)
         let onDiscAnnulus = distanceFromCenter <= layout.outerDiscRadius
             && distanceFromCenter >= max(innerHoleRadius(for: layout), layout.centerControlFrame.width * 0.5)
 
@@ -1194,10 +1315,11 @@ public final class LauncherRadialView: NSView {
             return
         }
         titlePill.setText(text, symbolName: symbol)
+        let center = discCenter(for: layout)
         let size = titlePill.fittingPillSize(maxWidth: max(120, layout.outerDiscRadius * 1.4))
         titlePill.frame = CGRect(
-            x: (layout.center.x - size.width * 0.5).rounded(),
-            y: (layout.center.y - layout.outerDiscRadius - size.height * 0.5).rounded(),
+            x: (center.x - size.width * 0.5).rounded(),
+            y: (center.y - layout.outerDiscRadius - size.height * 0.5).rounded(),
             width: size.width,
             height: size.height
         )
@@ -1211,6 +1333,9 @@ public final class LauncherRadialView: NSView {
     var titlePillTextForTesting: String? { titlePill.isHidden ? nil : titlePill.text }
     var activePageContainerForTesting: NSView { activePageContainer }
     var outgoingPageContainersForTesting: [NSView] { outgoingPageContainers }
+    var isWidgetWingVisibleForTesting: Bool { !widgetWingView.isHidden }
+    var widgetWingViewForTesting: LauncherWidgetWingView { widgetWingView }
+    var hasCachedWidgetMaskForTesting: Bool { unifiedMaskCache != nil }
 
     private func showTooltip(for itemLayout: ItemLayout, isMissing: Bool) {
         guard showTooltips, let layout = currentLayout else { return }
@@ -1224,17 +1349,19 @@ public final class LauncherRadialView: NSView {
             suffix = ""
         }
         tooltipView.text = itemLayout.item.displayName + suffix
+        let origin = discOrigin(for: layout)
+        let fullSize = composedSize(for: layout)
         let pillSize = tooltipView.fittingPillSize(maxWidth: max(140, layout.panelSize.width - 28))
 
         // Position neatly above the hovered item (or below if near the top edge of the panel)
-        var x = itemLayout.center.x - pillSize.width * 0.5
-        x = min(max(8, x), layout.panelSize.width - pillSize.width - 8)
-        let preferredY = itemLayout.hitFrame.minY - pillSize.height - 8
+        var x = origin.x + itemLayout.center.x - pillSize.width * 0.5
+        x = min(max(8, x), fullSize.width - pillSize.width - 8)
+        let preferredY = origin.y + itemLayout.hitFrame.minY - pillSize.height - 8
         let y: CGFloat
         if preferredY >= 6 {
             y = preferredY
         } else {
-            y = min(layout.panelSize.height - pillSize.height - 6, itemLayout.hitFrame.maxY + 8)
+            y = min(fullSize.height - pillSize.height - 6, origin.y + itemLayout.hitFrame.maxY + 8)
         }
 
         tooltipView.frame = CGRect(x: x.rounded(), y: y.rounded(), width: pillSize.width, height: pillSize.height)
@@ -1289,14 +1416,23 @@ public final class LauncherRadialView: NSView {
     /// Pure centered scale transform keeping AppKit's native (0, 0) layer anchorPoint untouched
     /// so NSView layout never fights layer.position or causes drift/jumping.
     static func centeredScaleTransform(scale: CGFloat, size: CGSize) -> CATransform3D {
+        scaleTransform(scale: scale, around: CGPoint(x: size.width * 0.5, y: size.height * 0.5))
+    }
+
+    static func scaleTransform(scale: CGFloat, around anchor: CGPoint) -> CATransform3D {
         if abs(scale - 1.0) < 0.0001 { return CATransform3DIdentity }
-        let cx = size.width * 0.5
-        let cy = size.height * 0.5
         var t = CATransform3DIdentity
-        t = CATransform3DTranslate(t, cx, cy, 0)
+        t = CATransform3DTranslate(t, anchor.x, anchor.y, 0)
         t = CATransform3DScale(t, scale, scale, 1.0)
-        t = CATransform3DTranslate(t, -cx, -cy, 0)
+        t = CATransform3DTranslate(t, -anchor.x, -anchor.y, 0)
         return t
+    }
+
+    private func rootScaleAnchorPoint() -> CGPoint {
+        if let wing = currentWingLayout {
+            return wing.discCenter
+        }
+        return CGPoint(x: rootContainer.bounds.width * 0.5, y: rootContainer.bounds.height * 0.5)
     }
 
     private func currentLayerScale(_ layer: CALayer) -> CGFloat {
@@ -1348,6 +1484,47 @@ public final class LauncherRadialView: NSView {
         image.resizingMode = .stretch
         return image
     }
+
+    private struct UnifiedMaskKey: Equatable {
+        let wing: WidgetWingLayout
+        let holeRadius: CGFloat
+    }
+
+    /// Releases cached rasterised masks (re-rendered on the next open).
+    public func purgeRenderCaches() {
+        unifiedMaskCache = nil
+    }
+
+    private func unifiedMaskImage(for wing: WidgetWingLayout, holeRadius: CGFloat, path: CGPath) -> NSImage {
+        let key = UnifiedMaskKey(wing: wing, holeRadius: holeRadius)
+        if let cached = unifiedMaskCache, cached.key == key {
+            return cached.image
+        }
+        let image = Self.makeUnifiedMaskImage(size: wing.composedSize, flippedPath: path)
+        unifiedMaskCache = (key, image)
+        return image
+    }
+
+    /// Generates an anti-aliased alpha mask image for `NSVisualEffectView.maskImage` from a flipped `CGPath`,
+    /// so behind-window vibrancy clips pixel-accurately to the unified ring + widget wing silhouette.
+    private static func makeUnifiedMaskImage(size: CGSize, flippedPath: CGPath) -> NSImage {
+        let w = max(4, ceil(size.width))
+        let h = max(4, ceil(size.height))
+        let image = NSImage(size: NSSize(width: w, height: h), flipped: false) { _ in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            ctx.setAllowsAntialiasing(true)
+            ctx.setShouldAntialias(true)
+            ctx.translateBy(x: 0, y: h)
+            ctx.scaleBy(x: 1, y: -1)
+            ctx.addPath(flippedPath)
+            ctx.setFillColor(NSColor.black.cgColor)
+            ctx.fillPath(using: .evenOdd)
+            return true
+        }
+        image.capInsets = NSEdgeInsets()
+        image.resizingMode = .stretch
+        return image
+    }
 }
 
 // MARK: - Supporting AppKit Subviews
@@ -1384,7 +1561,11 @@ private final class LauncherItemView: NSView {
     private let highlightLayer = CALayer()
     private let focusRingLayer = CALayer()
     private let runningDotLayer = CALayer()
-    private let iconImageView = NSImageView()
+    /// The icon is drawn by a plain layer, not an `NSImageView`: every `NSControl` that joins the window
+    /// makes AppKit register a key-value dependency on the long-lived container that is never removed, so
+    /// rebuilding pages (every open and folder transition) slowly accumulated memory.
+    private let iconLayer = CALayer()
+    private let icon: NSImage
     private var targetState: TargetState = .none
     private var isPressed = false
     /// True between a mouseDown on this item and the matching mouseUp.
@@ -1408,6 +1589,7 @@ private final class LauncherItemView: NSView {
         self.isDark = isDark
         self.isMissing = isMissing
         self.isRunning = isRunning
+        self.icon = icon
         super.init(frame: itemLayout.hitFrame)
 
         wantsLayer = true
@@ -1430,25 +1612,26 @@ private final class LauncherItemView: NSView {
         layer?.addSublayer(focusRingLayer)
 
         let iconSize = itemLayout.iconFrame.size
-        iconImageView.frame = CGRect(
+        let iconFrame = CGRect(
             x: (bounds.width - iconSize.width) * 0.5,
             y: (bounds.height - iconSize.height) * 0.5,
             width: iconSize.width,
             height: iconSize.height
         )
-        iconImageView.image = icon
-        iconImageView.imageScaling = .scaleProportionallyUpOrDown
-        iconImageView.wantsLayer = true
+        iconLayer.frame = iconFrame
+        iconLayer.contentsGravity = .resizeAspect
+        iconLayer.actions = ["contents": NSNull(), "contentsScale": NSNull()]
         if isMissing {
-            iconImageView.alphaValue = 0.72
+            iconLayer.opacity = 0.72
         }
-        addSubview(iconImageView)
+        updateIconContents()
+        layer?.addSublayer(iconLayer)
 
         if isRunning {
             let dotSize = max(4.0, min(5.5, iconSize.height * 0.095))
             runningDotLayer.frame = CGRect(
                 x: (bounds.width - dotSize) * 0.5,
-                y: iconImageView.frame.maxY + 2.0,
+                y: iconFrame.maxY + 2.0,
                 width: dotSize,
                 height: dotSize
             )
@@ -1478,6 +1661,22 @@ private final class LauncherItemView: NSView {
         let local = convert(point, from: superview)
         return containsInCircle(local) ? self : nil
     }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateIconContents()
+    }
+
+    /// Picks the icon representation for the current display scale (Retina / non-Retina, mixed-DPI setups).
+    private func updateIconContents() {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        let contentsScale = icon.recommendedLayerContentsScale(scale)
+        guard iconLayer.contents == nil || iconLayer.contentsScale != contentsScale else { return }
+        iconLayer.contentsScale = contentsScale
+        iconLayer.contents = icon.layerContents(forContentsScale: contentsScale)
+    }
+
+    var iconLayerForTesting: CALayer { iconLayer }
 
     /// Hover / keyboard focus is driven by the parent radial view.
     func setTargetState(_ newState: TargetState) {

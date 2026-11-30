@@ -8,6 +8,8 @@ public enum ConfigurationValidationError: Error, LocalizedError, Equatable, Send
     case duplicatePageID(UUID)
     case duplicateRingID(UUID)
     case duplicateItemID(UUID)
+    case duplicateWidgetID(UUID)
+    case tooManyWidgets(count: Int, maxCount: Int)
     case folderNestingTooDeep(maxDepth: Int)
     case cycleDetected(pageID: UUID)
     case emptyPageName(pageID: UUID)
@@ -32,6 +34,10 @@ public enum ConfigurationValidationError: Error, LocalizedError, Equatable, Send
             return "Duplicate ring identifier detected (\(id.uuidString))."
         case .duplicateItemID(let id):
             return "Duplicate item identifier detected (\(id.uuidString))."
+        case .duplicateWidgetID(let id):
+            return "Duplicate widget identifier detected (\(id.uuidString))."
+        case .tooManyWidgets(let count, let maxCount):
+            return "Too many side widgets configured (\(count), maximum \(maxCount))."
         case .folderNestingTooDeep(let maxDepth):
             return "Folder hierarchy exceeds maximum allowed depth (\(maxDepth))."
         case .cycleDetected(let id):
@@ -82,6 +88,19 @@ public enum ConfigurationValidator {
         try checkRange("startingAngleDegrees", app.startingAngleDegrees, AppearanceConfiguration.startingAngleRange)
         try checkRange("opacity", app.opacity, AppearanceConfiguration.opacityRange)
         try checkRange("hoverScale", app.hoverScale, AppearanceConfiguration.hoverScaleRange)
+
+        if config.widgets.items.count > WidgetConfiguration.maxWidgetCount {
+            throw ConfigurationValidationError.tooManyWidgets(
+                count: config.widgets.items.count,
+                maxCount: WidgetConfiguration.maxWidgetCount
+            )
+        }
+        var seenWidgetIDs = Set<UUID>()
+        for widget in config.widgets.items {
+            if !seenWidgetIDs.insert(widget.id).inserted {
+                throw ConfigurationValidationError.duplicateWidgetID(widget.id)
+            }
+        }
 
         var seenPageIDs = Set<UUID>()
         var seenRingIDs = Set<UUID>()
@@ -232,6 +251,23 @@ public enum ConfigurationRepair {
         appearance.opacity = clamped("Backdrop opacity", appearance.opacity, AppearanceConfiguration.opacityRange, fallback: defaults.opacity, &notes)
         appearance.hoverScale = clamped("Hover scale", appearance.hoverScale, AppearanceConfiguration.hoverScaleRange, fallback: defaults.hoverScale, &notes)
         repaired.appearance = appearance
+
+        var widgets = repaired.widgets
+        if widgets.items.count > WidgetConfiguration.maxWidgetCount {
+            let excess = widgets.items.count - WidgetConfiguration.maxWidgetCount
+            widgets.items = Array(widgets.items.prefix(WidgetConfiguration.maxWidgetCount))
+            notes.append("Trimmed \(excess) extra side widget\(excess == 1 ? "" : "s") above the maximum of \(WidgetConfiguration.maxWidgetCount).")
+        }
+        var seenWidgetIDs = Set<UUID>()
+        for index in widgets.items.indices {
+            if !seenWidgetIDs.insert(widgets.items[index].id).inserted {
+                let newID = UUID()
+                widgets.items[index].id = newID
+                seenWidgetIDs.insert(newID)
+                notes.append("Side widget “\(widgets.items[index].kind.displayName)” had a duplicate identifier; assigned a new one.")
+            }
+        }
+        repaired.widgets = widgets
 
         var seenPageIDs = Set<UUID>()
         var seenRingIDs = Set<UUID>()

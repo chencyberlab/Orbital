@@ -54,7 +54,23 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         model.resumeHotkeyAfterRecording()
         // Persist pending slider edits, delete orphaned custom icons, and end the undo session.
         model.finalizeEditingSession()
+        // Tear the SwiftUI hierarchy down once the close finishes: a menu bar app may run for weeks, and a
+        // hidden Settings window would otherwise keep its views, preview icons and live widget telemetry alive.
+        // Navigation state lives in the model, so reopening restores the same section.
+        DispatchQueue.main.async { [weak self] in
+            self?.releaseWindowIfHidden()
+        }
     }
+
+    /// Releases the closed Settings window and its content (also used on memory pressure). No-op while visible.
+    public func releaseWindowIfHidden() {
+        guard let window, !window.isVisible else { return }
+        window.delegate = nil
+        window.contentViewController = nil
+        self.window = nil
+    }
+
+    var hasWindowForTesting: Bool { window != nil }
 
     /// Settings edits and the window's text fields share the model's undo history (Edit ▸ Undo / Redo).
     public func windowWillReturnUndoManager(_ window: NSWindow) -> UndoManager? {

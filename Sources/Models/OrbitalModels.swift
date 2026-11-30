@@ -209,6 +209,7 @@ public struct OrbitalConfiguration: Codable, Equatable, Hashable, Sendable {
     public var hotkey: HotkeyConfiguration
     public var behavior: BehaviorConfiguration
     public var appearance: AppearanceConfiguration
+    public var widgets: WidgetConfiguration
     public var root: OrbitalPage
 
     public init(
@@ -216,12 +217,14 @@ public struct OrbitalConfiguration: Codable, Equatable, Hashable, Sendable {
         hotkey: HotkeyConfiguration = .defaultHotkey,
         behavior: BehaviorConfiguration = .default,
         appearance: AppearanceConfiguration = .default,
+        widgets: WidgetConfiguration = .default,
         root: OrbitalPage = OrbitalPage(name: "Root", rings: [OrbitalRing(name: "Inner Ring")])
     ) {
         self.schemaVersion = schemaVersion
         self.hotkey = hotkey
         self.behavior = behavior
         self.appearance = appearance
+        self.widgets = widgets
         self.root = root
     }
 
@@ -230,6 +233,7 @@ public struct OrbitalConfiguration: Codable, Equatable, Hashable, Sendable {
         case hotkey
         case behavior
         case appearance
+        case widgets
         case root
     }
 
@@ -239,6 +243,7 @@ public struct OrbitalConfiguration: Codable, Equatable, Hashable, Sendable {
         self.hotkey = try c.decodeIfPresent(HotkeyConfiguration.self, forKey: .hotkey) ?? .defaultHotkey
         self.behavior = try c.decodeIfPresent(BehaviorConfiguration.self, forKey: .behavior) ?? .default
         self.appearance = try c.decodeIfPresent(AppearanceConfiguration.self, forKey: .appearance) ?? .default
+        self.widgets = (try? c.decodeIfPresent(WidgetConfiguration.self, forKey: .widgets)) ?? .default
         self.root = try c.decode(OrbitalPage.self, forKey: .root)
     }
 }

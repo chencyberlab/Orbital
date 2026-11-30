@@ -90,7 +90,8 @@ public final class LauncherWindowController: NSObject, NSWindowDelegate {
         screen: NSScreen,
         anchorPoint: CGPoint,
         positionMode: OpeningPosition,
-        capturePreviousApp: Bool
+        capturePreviousApp: Bool,
+        wingLayout: WidgetWingLayout? = nil
     ) {
         if capturePreviousApp {
             let frontmost = NSWorkspace.shared.frontmostApplication
@@ -100,17 +101,28 @@ public final class LauncherWindowController: NSObject, NSWindowDelegate {
         }
 
         currentScreenFrame = screen.visibleFrame
-        let discOrigin = RingLayoutEngine.clampedPanelOrigin(
-            panelSize: layout.panelSize,
-            anchorPoint: anchorPoint,
-            usableScreenFrame: screen.visibleFrame,
-            positionMode: positionMode
-        )
+        let composedSize = wingLayout?.composedSize ?? layout.panelSize
+        let panelOrigin: CGPoint
+        if let wingLayout {
+            panelOrigin = WidgetWingLayout.clampedComposedPanelOrigin(
+                wingLayout: wingLayout,
+                anchorPoint: anchorPoint,
+                usableScreenFrame: screen.visibleFrame,
+                positionMode: positionMode
+            )
+        } else {
+            panelOrigin = RingLayoutEngine.clampedPanelOrigin(
+                panelSize: layout.panelSize,
+                anchorPoint: anchorPoint,
+                usableScreenFrame: screen.visibleFrame,
+                positionMode: positionMode
+            )
+        }
         let windowFrame = CGRect(
-            x: discOrigin.x - shadowPadding,
-            y: discOrigin.y - shadowPadding,
-            width: layout.panelSize.width + shadowPadding * 2,
-            height: layout.panelSize.height + shadowPadding * 2
+            x: panelOrigin.x - shadowPadding,
+            y: panelOrigin.y - shadowPadding,
+            width: composedSize.width + shadowPadding * 2,
+            height: composedSize.height + shadowPadding * 2
         )
         activeAnchorPoint = CGPoint(x: windowFrame.midX, y: windowFrame.midY)
 
@@ -119,8 +131,8 @@ public final class LauncherWindowController: NSObject, NSWindowDelegate {
         radialView.frame = CGRect(
             x: shadowPadding,
             y: shadowPadding,
-            width: layout.panelSize.width,
-            height: layout.panelSize.height
+            width: composedSize.width,
+            height: composedSize.height
         )
         CATransaction.flush()
 
@@ -137,12 +149,14 @@ public final class LauncherWindowController: NSObject, NSWindowDelegate {
     /// window to fit again on the next open.
     public func updatePanelGeometryForFolderTransition(
         layout: PageLayoutResult,
-        positionMode: OpeningPosition
+        positionMode: OpeningPosition,
+        wingLayout: WidgetWingLayout? = nil
     ) {
         let currentSize = radialView.frame.size
+        let targetSize = wingLayout?.composedSize ?? layout.panelSize
         let discAreaSize = CGSize(
-            width: max(currentSize.width, layout.panelSize.width),
-            height: max(currentSize.height, layout.panelSize.height)
+            width: max(currentSize.width, targetSize.width),
+            height: max(currentSize.height, targetSize.height)
         )
         let usableFrame = currentVisibleFrameForPanel()
         let desiredAnchor = CGPoint(x: panel.frame.midX, y: panel.frame.midY)

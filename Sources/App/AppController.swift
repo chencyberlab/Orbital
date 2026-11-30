@@ -17,6 +17,7 @@ public final class AppController: NSObject, NSApplicationDelegate {
     private var settingsWindowController: SettingsWindowController!
     private var statusBarController: StatusBarController!
     private var signalSources: [DispatchSourceSignal] = []
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var activationObserver: NSObjectProtocol?
     private let configDirectory: URL?
 
@@ -69,6 +70,7 @@ public final class AppController: NSObject, NSApplicationDelegate {
         observeDuplicateLaunches()
         registerInitialHotkey()
         installTerminationSignalHandlers()
+        installMemoryPressureHandler()
         statusBarController.refreshMenuState()
 
         if loadReport.recoveredFromCorruption {
@@ -126,6 +128,9 @@ public final class AppController: NSObject, NSApplicationDelegate {
                 self.appModel.selectedPageID = pageID
             }
             self.settingsWindowController.show(section: .ringsAndFolders)
+        }
+        launcherController.onRequestOpenWidgetsSettings = { [weak self] in
+            self?.settingsWindowController.show(section: .widgets)
         }
 
         statusBarController.hotkeyStatusProvider = { [weak self] in
@@ -263,7 +268,29 @@ public final class AppController: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Swift frees memory deterministically (ARC), so there is nothing to "garbage collect"; but when macOS
+    /// signals memory pressure Orbital gives back everything it can rebuild on demand: icon and symbol caches,
+    /// rendered masks, the Settings picker cache and a closed Settings window.
+    private func installMemoryPressureHandler() {
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                self?.handleMemoryPressure()
+            }
+        }
+        source.resume()
+        memoryPressureSource = source
+    }
+
+    func handleMemoryPressure() {
+        launcherController?.purgeCachesForMemoryPressure()
+        appModel?.purgeCachesForMemoryPressure()
+        settingsWindowController?.releaseWindowIfHidden()
+    }
+
     private func teardown() {
+        memoryPressureSource?.cancel()
+        memoryPressureSource = nil
         appModel?.finalizeEditingSession()
         hotkeyManager?.unregisterAll()
         launcherController?.teardown()

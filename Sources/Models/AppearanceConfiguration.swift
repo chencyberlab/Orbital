@@ -86,6 +86,24 @@ public enum EntranceStyle: String, Codable, CaseIterable, Hashable, Sendable {
     }
 }
 
+/// How folder pages are sized relative to the main (root) ring.
+public enum FolderSizing: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
+    /// Each folder is sized to fit its own contents, so small folders open as a smaller disc.
+    case fitContents
+    /// Folders are never smaller than the main ring and place their rings on the main ring's tracks.
+    /// A folder that needs more room than the main ring still grows to fit.
+    case matchMainRing
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .fitContents: return "Fit Contents"
+        case .matchMainRing: return "Match Main Ring"
+        }
+    }
+}
+
 public struct BehaviorConfiguration: Codable, Equatable, Hashable, Sendable {
     public var openingPosition: OpeningPosition
     public var resetToRootOnDismiss: Bool
@@ -146,6 +164,7 @@ public struct AppearanceConfiguration: Codable, Equatable, Hashable, Sendable {
     public var entranceStyle: EntranceStyle
     public var showRingGuides: Bool
     public var showRunningIndicators: Bool
+    public var folderSizing: FolderSizing
 
     public static let iconSizeRange: ClosedRange<Double> = 28...96
     public static let minimumItemSpacingRange: ClosedRange<Double> = 4...48
@@ -180,7 +199,8 @@ public struct AppearanceConfiguration: Codable, Equatable, Hashable, Sendable {
         backdropStyle: BackdropStyle = .glass,
         entranceStyle: EntranceStyle = .bloom,
         showRingGuides: Bool = true,
-        showRunningIndicators: Bool = true
+        showRunningIndicators: Bool = true,
+        folderSizing: FolderSizing = .fitContents
     ) {
         self.iconSize = iconSize
         self.minimumItemSpacing = minimumItemSpacing
@@ -196,6 +216,7 @@ public struct AppearanceConfiguration: Codable, Equatable, Hashable, Sendable {
         self.entranceStyle = entranceStyle
         self.showRingGuides = showRingGuides
         self.showRunningIndicators = showRunningIndicators
+        self.folderSizing = folderSizing
     }
 
     enum CodingKeys: String, CodingKey {
@@ -213,6 +234,7 @@ public struct AppearanceConfiguration: Codable, Equatable, Hashable, Sendable {
         case entranceStyle
         case showRingGuides
         case showRunningIndicators
+        case folderSizing
     }
 
     /// Numeric fields keep strict type decoding (range problems are fixed by `ConfigurationRepair`), while enum and
@@ -234,6 +256,7 @@ public struct AppearanceConfiguration: Codable, Equatable, Hashable, Sendable {
         self.entranceStyle = (try? c.decodeIfPresent(EntranceStyle.self, forKey: .entranceStyle)) ?? d.entranceStyle
         self.showRingGuides = (try? c.decodeIfPresent(Bool.self, forKey: .showRingGuides)) ?? d.showRingGuides
         self.showRunningIndicators = (try? c.decodeIfPresent(Bool.self, forKey: .showRunningIndicators)) ?? d.showRunningIndicators
+        self.folderSizing = (try? c.decodeIfPresent(FolderSizing.self, forKey: .folderSizing)) ?? d.folderSizing
     }
 }
 

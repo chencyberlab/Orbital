@@ -288,6 +288,10 @@ build_app() {
         -framework ServiceManagement
         -framework QuartzCore
         -framework UniformTypeIdentifiers
+        -framework IOKit
+        -framework CoreAudio
+        -framework AudioToolbox
+        -framework SystemConfiguration
         "${COLLECTED_FILES[@]}"
         -o "$staging_exec"
     )
@@ -390,6 +394,10 @@ run_tests() {
         -framework ServiceManagement
         -framework QuartzCore
         -framework UniformTypeIdentifiers
+        -framework IOKit
+        -framework CoreAudio
+        -framework AudioToolbox
+        -framework SystemConfiguration
         "${app_sources[@]}"
         "${test_sources[@]}"
         -o "$test_bin"

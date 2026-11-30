@@ -60,6 +60,24 @@ public struct PageLayoutResult: Equatable, Sendable {
     public let warnings: [String]
 }
 
+/// Minimum geometry a page should occupy: per-ring minimum radii (by ring index, inner first) and a minimum
+/// disc radius. Used to open folders at the main ring's size. A floor only ever pushes rings outward, so it can
+/// never cause overlap; rings beyond `ringRadii` (or a page needing more room) are laid out normally.
+public struct RingSizeFloor: Equatable, Sendable {
+    public let ringRadii: [CGFloat]
+    public let outerDiscRadius: CGFloat
+
+    public init(ringRadii: [CGFloat], outerDiscRadius: CGFloat) {
+        self.ringRadii = ringRadii
+        self.outerDiscRadius = outerDiscRadius
+    }
+
+    /// Floor matching an existing layout's ring tracks and disc size.
+    public init(matching layout: PageLayoutResult) {
+        self.init(ringRadii: layout.rings.map(\.radius), outerDiscRadius: layout.outerDiscRadius)
+    }
+}
+
 public struct RingLayoutEngine: Sendable {
     public static let defaultCenterControlDiameter: CGFloat = 52
     public static let minimumCenterControlDiameter: CGFloat = 40
@@ -78,12 +96,30 @@ public struct RingLayoutEngine: Sendable {
         appearance: AppearanceConfiguration,
         availableBounds: CGRect,
         centerControlDiameter: CGFloat = RingLayoutEngine.defaultCenterControlDiameter,
-        outerPadding: CGFloat = RingLayoutEngine.defaultOuterPadding
+        outerPadding: CGFloat = RingLayoutEngine.defaultOuterPadding,
+        sizeFloor: RingSizeFloor? = nil
     ) -> PageLayoutResult {
         let maxUsableDiameter = max(
             120,
             min(availableBounds.width, availableBounds.height) - Self.screenEdgeMargin * 2
         )
+
+        // 0. Honour a size floor (e.g. "folders match the main ring") whenever the result still fits on screen.
+        //    Otherwise fall through to normal sizing, so a floor can never make a page fit worse.
+        if let sizeFloor {
+            let floored = computeCandidate(
+                page: page,
+                appearance: appearance,
+                scale: 1.0,
+                honorManualRadius: true,
+                baseCenterDiameter: centerControlDiameter,
+                outerPadding: outerPadding,
+                sizeFloor: sizeFloor
+            )
+            if floored.outerDiscRadius * 2 <= maxUsableDiameter {
+                return makeResult(pageID: page.id, candidate: floored, scale: 1.0, fitStatus: .fits)
+            }
+        }
 
         // 1. Try full-scale layout honoring manual radius overrides.
         let natural = computeCandidate(
@@ -176,6 +212,28 @@ public struct RingLayoutEngine: Sendable {
             scale: best.effectiveScaleRatio,
             fitStatus: .adjustedToFit(scale: best.effectiveScaleRatio, note: note),
             extraWarnings: bestScale < 0.99 ? [note] : []
+        )
+    }
+
+    /// Lays out any page in `root`'s tree, applying `appearance.folderSizing`: with `.matchMainRing`, folder pages
+    /// are never smaller than the main ring and put their rings on its tracks. The launcher and the Settings preview
+    /// both use this so they always agree. Pass `rootLayout` when the root's layout for the same bounds is cached.
+    public func layout(
+        page: OrbitalPage,
+        inRoot root: OrbitalPage,
+        appearance: AppearanceConfiguration,
+        availableBounds: CGRect,
+        rootLayout: PageLayoutResult? = nil
+    ) -> PageLayoutResult {
+        guard page.id != root.id, appearance.folderSizing == .matchMainRing else {
+            return layout(page: page, appearance: appearance, availableBounds: availableBounds)
+        }
+        let main = rootLayout ?? layout(page: root, appearance: appearance, availableBounds: availableBounds)
+        return layout(
+            page: page,
+            appearance: appearance,
+            availableBounds: availableBounds,
+            sizeFloor: RingSizeFloor(matching: main)
         )
     }
 
@@ -290,7 +348,8 @@ public struct RingLayoutEngine: Sendable {
         honorManualRadius: Bool,
         baseCenterDiameter: CGFloat,
         outerPadding: CGFloat,
-        forceMinimumFloor: Bool = false
+        forceMinimumFloor: Bool = false,
+        sizeFloor: RingSizeFloor? = nil
     ) -> CandidateLayout {
         let hoverScale = CGFloat(max(1.0, appearance.hoverScale))
         let globalBaseIcon = CGFloat(appearance.iconSize)
@@ -359,6 +418,11 @@ public struct RingLayoutEngine: Sendable {
                 }
             }
 
+            // Optional floor: sit on (or outside) the matching ring track of the reference page.
+            if let sizeFloor, ringIndex < sizeFloor.ringRadii.count {
+                radius = max(radius, sizeFloor.ringRadii[ringIndex])
+            }
+
             let innerBound = radius - hoverFootprint * 0.5
             let outerBound = radius + hoverFootprint * 0.5
 
@@ -382,11 +446,14 @@ public struct RingLayoutEngine: Sendable {
             previousOuterRadius = outerBound
         }
 
-        let outerDiscRadius: CGFloat
+        var outerDiscRadius: CGFloat
         if let last = candidateRings.last {
             outerDiscRadius = last.outerBoundRadius + effectivePadding
         } else {
             outerDiscRadius = interpolatedCenterDiameter * 0.5 + 44 + effectivePadding
+        }
+        if let sizeFloor {
+            outerDiscRadius = max(outerDiscRadius, sizeFloor.outerDiscRadius)
         }
 
         if page.rings.isEmpty {

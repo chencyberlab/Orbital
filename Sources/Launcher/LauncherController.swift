@@ -7,6 +7,8 @@ import Foundation
 public final class LauncherController {
     /// Opens Rings & Folders settings, selecting the given page when provided.
     public var onRequestOpenSettings: ((UUID?) -> Void)?
+    /// Opens the Side Widgets settings section directly (e.g. from the widget Quick Bar's `•••` button).
+    public var onRequestOpenWidgetsSettings: (() -> Void)?
 
     public private(set) var stateMachine = LauncherStateMachine()
     public private(set) var navigator: FolderNavigator
@@ -16,22 +18,27 @@ public final class LauncherController {
     private let iconCache: IconCache
     private let applicationService: ApplicationService
     private let windowController: LauncherWindowController
+    private let telemetryService: SystemWidgetTelemetryService
 
     private var lastDismissReason: LauncherWindowController.DismissReason = .escape
     private var precomputedRootLayout: (bounds: CGRect, result: PageLayoutResult)?
+    private var activeWingSide: WidgetHorizontalSide = .right
+    private var latestTelemetry: SystemTelemetrySnapshot = .placeholder
 
     public init(
         configuration: OrbitalConfiguration,
         layoutEngine: RingLayoutEngine,
         iconCache: IconCache,
         applicationService: ApplicationService,
-        windowController: LauncherWindowController? = nil
+        windowController: LauncherWindowController? = nil,
+        telemetryService: SystemWidgetTelemetryService? = nil
     ) {
         self.configuration = configuration
         self.layoutEngine = layoutEngine
         self.iconCache = iconCache
         self.applicationService = applicationService
         self.windowController = windowController ?? LauncherWindowController()
+        self.telemetryService = telemetryService ?? SystemWidgetTelemetryService()
         self.navigator = FolderNavigator(rootID: configuration.root.id)
 
         bindCallbacks()
@@ -71,9 +78,22 @@ public final class LauncherController {
         navigator.reconcile(with: configuration.root)
 
         let activePage = navigator.currentPage(in: configuration.root)
-        let layout = computeLayout(for: activePage, visibleBounds: target.screen.visibleFrame)
+        let ringBounds = effectiveRingBounds(for: target.screen.visibleFrame)
+        let layout = computeLayout(for: activePage, visibleBounds: ringBounds)
+        let wingLayout = buildWingLayout(
+            for: layout,
+            anchorPoint: target.cursorLocation,
+            usableScreenFrame: target.screen.visibleFrame,
+            recomputeSide: !wasClosing
+        )
         let token = stateMachine.beginOpen()
         let motion = AccessibilitySupport.effectiveMotionStyle(for: configuration.appearance)
+
+        if wingLayout != nil {
+            startWidgetTelemetryIfNeeded()
+        } else {
+            telemetryService.stopMonitoring()
+        }
 
         if !wasClosing {
             windowController.radialView.render(
@@ -85,7 +105,10 @@ public final class LauncherController {
                 iconCache: iconCache,
                 applicationService: applicationService,
                 magneticSelection: configuration.behavior.magneticSelection,
-                breadcrumbTitle: breadcrumbTitle()
+                breadcrumbTitle: breadcrumbTitle(),
+                widgets: configuration.widgets,
+                wingLayout: wingLayout,
+                telemetry: latestTelemetry
             )
             windowController.radialView.prepareForEntrance(motion: motion)
             windowController.presentPanel(
@@ -93,7 +116,8 @@ public final class LauncherController {
                 screen: target.screen,
                 anchorPoint: target.cursorLocation,
                 positionMode: configuration.behavior.openingPosition,
-                capturePreviousApp: true
+                capturePreviousApp: true,
+                wingLayout: wingLayout
             )
         }
 
@@ -105,6 +129,7 @@ public final class LauncherController {
     public func dismiss(reason: LauncherWindowController.DismissReason) {
         guard let token = stateMachine.beginClose() else { return }
         lastDismissReason = reason
+        telemetryService.stopMonitoring()
 
         if reason == .launchedApplication {
             windowController.clearSavedPreviousAppForLaunch()
@@ -124,7 +149,10 @@ public final class LauncherController {
         }
     }
 
+    var isTelemetryMonitoringForTesting: Bool { telemetryService.isMonitoring }
+
     public func teardown() {
+        telemetryService.stopMonitoring()
         stateMachine.forceHide()
         windowController.teardown()
     }
@@ -170,10 +198,17 @@ public final class LauncherController {
             ?? NSScreen.main?.visibleFrame
             ?? CGRect(x: 0, y: 0, width: 1280, height: 800)
 
-        let layout = computeLayout(for: page, visibleBounds: screenBounds)
+        let layout = computeLayout(for: page, visibleBounds: effectiveRingBounds(for: screenBounds))
+        let wingLayout = buildWingLayout(
+            for: layout,
+            anchorPoint: CGPoint(x: windowController.panel.frame.midX, y: windowController.panel.frame.midY),
+            usableScreenFrame: screenBounds,
+            recomputeSide: false
+        )
         windowController.updatePanelGeometryForFolderTransition(
             layout: layout,
-            positionMode: configuration.behavior.openingPosition
+            positionMode: configuration.behavior.openingPosition,
+            wingLayout: wingLayout
         )
 
         let motion = AccessibilitySupport.effectiveMotionStyle(for: configuration.appearance)
@@ -188,7 +223,10 @@ public final class LauncherController {
             iconCache: iconCache,
             applicationService: applicationService,
             magneticSelection: configuration.behavior.magneticSelection,
-            breadcrumbTitle: breadcrumbTitle()
+            breadcrumbTitle: breadcrumbTitle(),
+            widgets: configuration.widgets,
+            wingLayout: wingLayout,
+            telemetry: latestTelemetry
         ) { [weak self] in
             self?.stateMachine.completeFolderTransition(token: token)
         }
@@ -198,6 +236,7 @@ public final class LauncherController {
         let resolution = applicationService.resolve(reference)
         guard resolution.isAvailable else {
             let pageContainingItem = navigator.currentPageID
+            telemetryService.stopMonitoring()
             stateMachine.forceHide()
             windowController.finishHidingPanel(reason: .systemEvent)
             if configuration.behavior.resetToRootOnDismiss {
@@ -279,12 +318,105 @@ public final class LauncherController {
             guard let self, self.stateMachine.allowsItemActivation else { return nil }
             return self.makeContextMenu(for: item)
         }
+        windowController.radialView.onWidgetAction = { [weak self] action in
+            self?.handleWidgetAction(action)
+        }
+    }
+
+    private func handleWidgetAction(_ action: WidgetAction) {
+        switch action {
+        case .toggleAudioMute:
+            _ = telemetryService.toggleMute()
+        case .setAudioVolume(let volume):
+            _ = telemetryService.setOutputVolume(volume)
+        case .openSystemSettings(let pane):
+            if let url = URL(string: pane.urlString) {
+                windowController.clearSavedPreviousAppForLaunch()
+                NSWorkspace.shared.open(url)
+                dismiss(reason: .launchedApplication)
+            }
+        case .openActivityMonitor:
+            openSystemApplication(
+                bundleIdentifier: "com.apple.ActivityMonitor",
+                fallbackPath: "/System/Applications/Utilities/Activity Monitor.app"
+            )
+        case .openCalendar:
+            openSystemApplication(bundleIdentifier: "com.apple.iCal", fallbackPath: "/System/Applications/Calendar.app")
+        case .openOrbitalWidgetsSettings:
+            dismiss(reason: .systemEvent)
+            onRequestOpenWidgetsSettings?()
+        }
+    }
+
+    /// Opens a bundled macOS app by bundle identifier (robust to relocation), falling back to its usual path.
+    private func openSystemApplication(bundleIdentifier: String, fallbackPath: String) {
+        let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier)
+            ?? URL(fileURLWithPath: fallbackPath)
+        windowController.clearSavedPreviousAppForLaunch()
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+        dismiss(reason: .launchedApplication)
+    }
+
+    /// Drops rebuildable caches (icons, widget symbols, rendered masks) in response to system memory pressure.
+    /// Skipped while the launcher is on screen so nothing visible has to be re-rendered mid-animation.
+    public func purgeCachesForMemoryPressure() {
+        guard !stateMachine.isVisibleOrAnimating else { return }
+        iconCache.clear()
+        precomputedRootLayout = nil
+        WidgetSymbolCache.removeAll()
+        windowController.radialView.purgeRenderCaches()
+    }
+
+    private func startWidgetTelemetryIfNeeded() {
+        guard configuration.widgets.isEffectivelyVisible else {
+            telemetryService.stopMonitoring()
+            return
+        }
+        let kinds = Set(configuration.widgets.items.map(\.kind))
+        telemetryService.startMonitoring(for: kinds) { [weak self] snapshot in
+            guard let self else { return }
+            self.latestTelemetry = snapshot
+            self.windowController.radialView.updateWidgetTelemetry(snapshot)
+        }
+    }
+
+    private func effectiveRingBounds(for screenVisibleFrame: CGRect) -> CGRect {
+        WidgetWingLayout.ringBounds(forScreenVisibleFrame: screenVisibleFrame, widgets: configuration.widgets)
+    }
+
+    private func buildWingLayout(
+        for layout: PageLayoutResult,
+        anchorPoint: CGPoint,
+        usableScreenFrame: CGRect,
+        recomputeSide: Bool
+    ) -> WidgetWingLayout? {
+        guard configuration.widgets.isEffectivelyVisible else { return nil }
+        if recomputeSide {
+            activeWingSide = WidgetWingLayout.resolveSide(
+                placement: configuration.widgets.placement,
+                anchorPoint: anchorPoint,
+                ringLayout: layout,
+                widgets: configuration.widgets,
+                usableScreenFrame: usableScreenFrame
+            )
+        } else if configuration.widgets.placement != .auto {
+            activeWingSide = (configuration.widgets.placement == .left) ? .left : .right
+        }
+        return WidgetWingLayout.compute(
+            ringLayout: layout,
+            widgets: configuration.widgets,
+            side: activeWingSide
+        )
     }
 
     private func warmUpForConfiguration() {
         iconCache.prewarm(page: configuration.root, maxItems: 48)
+        if configuration.widgets.isEffectivelyVisible {
+            // Slow first reads (disk capacity, CoreAudio start-up) happen off the main thread ahead of the first open.
+            telemetryService.prewarm(for: Set(configuration.widgets.items.map(\.kind)))
+        }
         if let screen = NSScreen.main ?? NSScreen.screens.first {
-            let bounds = screen.visibleFrame
+            let bounds = effectiveRingBounds(for: screen.visibleFrame)
             let result = layoutEngine.layout(
                 page: configuration.root,
                 appearance: configuration.appearance,
@@ -300,14 +432,23 @@ public final class LauncherController {
            cached.bounds == visibleBounds {
             return cached.result
         }
+        if page.id != configuration.root.id {
+            // Folder pages may be sized relative to the main ring (Appearance ▸ Folder Size).
+            let needsRoot = configuration.appearance.folderSizing == .matchMainRing
+            return layoutEngine.layout(
+                page: page,
+                inRoot: configuration.root,
+                appearance: configuration.appearance,
+                availableBounds: visibleBounds,
+                rootLayout: needsRoot ? computeLayout(for: configuration.root, visibleBounds: visibleBounds) : nil
+            )
+        }
         let result = layoutEngine.layout(
             page: page,
             appearance: configuration.appearance,
             availableBounds: visibleBounds
         )
-        if page.id == configuration.root.id {
-            precomputedRootLayout = (visibleBounds, result)
-        }
+        precomputedRootLayout = (visibleBounds, result)
         return result
     }
 
@@ -316,10 +457,22 @@ public final class LauncherController {
         let bounds = windowController.panel.screen?.visibleFrame
             ?? NSScreen.main?.visibleFrame
             ?? CGRect(x: 0, y: 0, width: 1280, height: 800)
-        let layout = computeLayout(for: page, visibleBounds: bounds)
+        let layout = computeLayout(for: page, visibleBounds: effectiveRingBounds(for: bounds))
+        let wingLayout = buildWingLayout(
+            for: layout,
+            anchorPoint: CGPoint(x: windowController.panel.frame.midX, y: windowController.panel.frame.midY),
+            usableScreenFrame: bounds,
+            recomputeSide: false
+        )
+        if wingLayout != nil {
+            startWidgetTelemetryIfNeeded()
+        } else {
+            telemetryService.stopMonitoring()
+        }
         windowController.updatePanelGeometryForFolderTransition(
             layout: layout,
-            positionMode: configuration.behavior.openingPosition
+            positionMode: configuration.behavior.openingPosition,
+            wingLayout: wingLayout
         )
         windowController.radialView.render(
             layout: layout,
@@ -330,7 +483,10 @@ public final class LauncherController {
             iconCache: iconCache,
             applicationService: applicationService,
             magneticSelection: configuration.behavior.magneticSelection,
-            breadcrumbTitle: breadcrumbTitle()
+            breadcrumbTitle: breadcrumbTitle(),
+            widgets: configuration.widgets,
+            wingLayout: wingLayout,
+            telemetry: latestTelemetry
         )
     }
 

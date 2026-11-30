@@ -7,6 +7,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Hashable, Senda
     case general
     case shortcut
     case ringsAndFolders
+    case widgets
     case appearance
     case backup
     case about
@@ -18,6 +19,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Hashable, Senda
         case .general: return "General"
         case .shortcut: return "Shortcut"
         case .ringsAndFolders: return "Rings & Folders"
+        case .widgets: return "Widgets"
         case .appearance: return "Appearance"
         case .backup: return "Backup"
         case .about: return "About"
@@ -29,6 +31,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Hashable, Senda
         case .general: return "gearshape"
         case .shortcut: return "command"
         case .ringsAndFolders: return "circle.circle"
+        case .widgets: return "square.grid.2x2"
         case .appearance: return "paintbrush"
         case .backup: return "externaldrive"
         case .about: return "info.circle"
@@ -191,6 +194,14 @@ public final class OrbitalAppModel: ObservableObject {
         }
         pendingIconDeletions.removeAll()
         undoManager.removeAllActions()
+        // The picker's small icons are only needed while Settings is open; they are re-rendered on demand.
+        pickerIconCache.clear()
+    }
+
+    /// Drops rebuildable Settings-side caches when macOS reports memory pressure.
+    public func purgeCachesForMemoryPressure() {
+        pickerIconCache.clear()
+        discoveredApplicationsCache = nil
     }
 
     // MARK: - Undo / Redo
@@ -425,6 +436,50 @@ public final class OrbitalAppModel: ObservableObject {
     public func applyLayoutPreset(_ preset: LayoutPreset) {
         mutateConfiguration(actionName: "Apply \(preset.displayName) Layout") { cfg in
             preset.apply(to: &cfg.appearance)
+        }
+    }
+
+    // MARK: - Side Widgets Editing
+
+    public func setWidgetsEnabled(_ enabled: Bool) {
+        mutateConfiguration(actionName: enabled ? "Enable Side Widgets" : "Disable Side Widgets") { cfg in
+            cfg.widgets.enabled = enabled
+            if enabled && cfg.widgets.items.isEmpty {
+                cfg.widgets.items = WidgetConfiguration.starterItems
+            }
+        }
+    }
+
+    public func addWidget(_ kind: WidgetKind) {
+        guard configuration.widgets.items.count < WidgetConfiguration.maxWidgetCount else {
+            lastErrorMessage = "You can show at most \(WidgetConfiguration.maxWidgetCount) side widgets at once."
+            return
+        }
+        mutateConfiguration(actionName: "Add \(kind.displayName) Widget") { cfg in
+            cfg.widgets.items.append(WidgetItem(kind: kind))
+        }
+    }
+
+    public func removeWidget(id: UUID) {
+        mutateConfiguration(actionName: "Remove Widget") { cfg in
+            cfg.widgets.items.removeAll { $0.id == id }
+        }
+    }
+
+    public func moveWidget(id: UUID, by offset: Int) {
+        mutateConfiguration(actionName: "Reorder Widget") { cfg in
+            guard let index = cfg.widgets.items.firstIndex(where: { $0.id == id }) else { return }
+            let dest = index + offset
+            guard cfg.widgets.items.indices.contains(dest) else { return }
+            let item = cfg.widgets.items.remove(at: index)
+            cfg.widgets.items.insert(item, at: dest)
+        }
+    }
+
+    /// Restores the starter widget list only; placement, style, width and the on/off switch are kept.
+    public func resetWidgetsToStarterSet() {
+        mutateConfiguration(actionName: "Restore Default Widgets") { cfg in
+            cfg.widgets.items = WidgetConfiguration.starterItems
         }
     }
 

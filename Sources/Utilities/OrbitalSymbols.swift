@@ -206,6 +206,54 @@ public enum OrbitalSymbols {
         return image
     }
 
+    @MainActor private static var bluetoothIcons: [CGFloat: NSImage] = [:]
+
+    /// Shared Bluetooth template icon (cached per point size; it is drawn on demand at any backing scale).
+    @MainActor
+    public static func bluetoothTemplateIcon(pointSize: CGFloat = 15) -> NSImage {
+        if let cached = bluetoothIcons[pointSize] {
+            return cached
+        }
+        let image = makeBluetoothTemplateIcon(pointSize: pointSize)
+        bluetoothIcons[pointSize] = image
+        return image
+    }
+
+    /// Draws a crisp monochrome Bluetooth template icon matching SF Symbol stroke weight.
+    public static func makeBluetoothTemplateIcon(pointSize: CGFloat = 15) -> NSImage {
+        let size = NSSize(width: pointSize, height: pointSize)
+        let image = NSImage(size: size, flipped: false) { rect in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            ctx.setAllowsAntialiasing(true)
+            ctx.setShouldAntialias(true)
+            ctx.setStrokeColor(NSColor.black.cgColor)
+            ctx.setLineWidth(max(1.25, pointSize * 0.095))
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+
+            let cx = rect.midX
+            let cy = rect.midY
+            let halfH = rect.height * 0.40
+            let dx = rect.width * 0.27
+            let qy = halfH * 0.50
+
+            let path = CGMutablePath()
+            // Upper-left tail -> center -> lower-right -> bottom -> top -> upper-right -> center -> lower-left tail
+            path.move(to: CGPoint(x: cx - dx, y: cy + qy))
+            path.addLine(to: CGPoint(x: cx + dx, y: cy - qy))
+            path.addLine(to: CGPoint(x: cx, y: cy - halfH))
+            path.addLine(to: CGPoint(x: cx, y: cy + halfH))
+            path.addLine(to: CGPoint(x: cx + dx, y: cy + qy))
+            path.addLine(to: CGPoint(x: cx - dx, y: cy - qy))
+
+            ctx.addPath(path)
+            ctx.strokePath()
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }
+
     /// Renders a visually distinct virtual folder icon (category-tinted circular orbital plate or custom image)
     /// so folders are immediately distinguishable from macOS application icons.
     public static func makeFolderIcon(
