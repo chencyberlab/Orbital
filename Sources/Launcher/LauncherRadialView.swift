@@ -18,6 +18,8 @@ public final class LauncherRadialView: NSView {
     /// Cache key + image for the unified ring/wing vibrancy mask, so re-opening with unchanged geometry
     /// reuses the rendered mask instead of rasterising a new full-size bitmap every time.
     private var unifiedMaskCache: (key: UnifiedMaskKey, image: NSImage)?
+    /// Same for the plain donut mask used on folder pages (and the root page without widgets).
+    private var donutMaskCache: (key: DonutMaskKey, image: NSImage)?
     private var currentAppearance: AppearanceConfiguration = .default
     private var showTooltips: Bool = true
     private var showShortcutDestinationsInTooltips: Bool = true
@@ -893,7 +895,7 @@ public final class LauncherRadialView: NSView {
 
             backdropView.frame = discRect
             backdropView.layer?.cornerRadius = 0
-            backdropView.maskImage = Self.makeDonutMaskImage(outerDiameter: discRect.width, holeRadius: holeRadius)
+            backdropView.maskImage = donutMaskImage(outerDiameter: discRect.width, holeRadius: holeRadius)
 
             solidBackdropView.frame = discRect
             solidBackdropView.layer?.cornerRadius = 0
@@ -1479,69 +1481,70 @@ public final class LauncherRadialView: NSView {
 
     /// Generates an anti-aliased circular donut alpha mask image for `NSVisualEffectView.maskImage`
     /// so macOS WindowServer clips behind-window translucency cleanly to the ring with a transparent center hole.
-    private static func makeDonutMaskImage(outerDiameter: CGFloat, holeRadius: CGFloat) -> NSImage {
+    static func makeDonutMaskImage(outerDiameter: CGFloat, holeRadius: CGFloat, scale: CGFloat) -> NSImage {
         let side = max(4, ceil(outerDiameter))
-        let image = NSImage(size: NSSize(width: side, height: side), flipped: false) { rect in
-            let path = NSBezierPath(ovalIn: rect)
-            let holeDiameter = min(side - 4, max(0, holeRadius * 2))
-            if holeDiameter > 2 {
-                let holeRect = NSRect(
-                    x: (rect.width - holeDiameter) * 0.5,
-                    y: (rect.height - holeDiameter) * 0.5,
-                    width: holeDiameter,
-                    height: holeDiameter
-                )
-                path.appendOval(in: holeRect)
-            }
-            path.windingRule = .evenOdd
-            NSColor.black.setFill()
-            path.fill()
-            return true
+        let rect = CGRect(x: 0, y: 0, width: side, height: side)
+        let path = CGMutablePath()
+        path.addEllipse(in: rect)
+        let holeDiameter = min(side - 4, max(0, holeRadius * 2))
+        if holeDiameter > 2 {
+            path.addEllipse(in: CGRect(
+                x: (side - holeDiameter) * 0.5,
+                y: (side - holeDiameter) * 0.5,
+                width: holeDiameter,
+                height: holeDiameter
+            ))
         }
-        image.capInsets = NSEdgeInsets()
-        image.resizingMode = .stretch
-        return image
+        return AlphaMask.image(size: rect.size, scale: scale, path: path)
     }
 
     private struct UnifiedMaskKey: Equatable {
         let wing: WidgetWingLayout
         let holeRadius: CGFloat
+        let scale: CGFloat
+    }
+
+    private struct DonutMaskKey: Equatable {
+        let outerDiameter: CGFloat
+        let holeRadius: CGFloat
+        let scale: CGFloat
     }
 
     /// Releases cached rasterised masks (re-rendered on the next open).
     public func purgeRenderCaches() {
         unifiedMaskCache = nil
+        donutMaskCache = nil
     }
 
     private func unifiedMaskImage(for wing: WidgetWingLayout, holeRadius: CGFloat, path: CGPath) -> NSImage {
-        let key = UnifiedMaskKey(wing: wing, holeRadius: holeRadius)
+        let key = UnifiedMaskKey(wing: wing, holeRadius: holeRadius, scale: AlphaMask.renderScale)
         if let cached = unifiedMaskCache, cached.key == key {
             return cached.image
         }
-        let image = Self.makeUnifiedMaskImage(size: wing.composedSize, flippedPath: path)
+        let image = Self.makeUnifiedMaskImage(size: wing.composedSize, flippedPath: path, scale: key.scale)
         unifiedMaskCache = (key, image)
+        return image
+    }
+
+    private func donutMaskImage(outerDiameter: CGFloat, holeRadius: CGFloat) -> NSImage {
+        let key = DonutMaskKey(outerDiameter: outerDiameter, holeRadius: holeRadius, scale: AlphaMask.renderScale)
+        if let cached = donutMaskCache, cached.key == key {
+            return cached.image
+        }
+        let image = Self.makeDonutMaskImage(outerDiameter: outerDiameter, holeRadius: holeRadius, scale: key.scale)
+        donutMaskCache = (key, image)
         return image
     }
 
     /// Generates an anti-aliased alpha mask image for `NSVisualEffectView.maskImage` from a flipped `CGPath`,
     /// so behind-window vibrancy clips pixel-accurately to the unified ring + widget wing silhouette.
-    private static func makeUnifiedMaskImage(size: CGSize, flippedPath: CGPath) -> NSImage {
+    static func makeUnifiedMaskImage(size: CGSize, flippedPath: CGPath, scale: CGFloat) -> NSImage {
         let w = max(4, ceil(size.width))
         let h = max(4, ceil(size.height))
-        let image = NSImage(size: NSSize(width: w, height: h), flipped: false) { _ in
-            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
-            ctx.setAllowsAntialiasing(true)
-            ctx.setShouldAntialias(true)
-            ctx.translateBy(x: 0, y: h)
-            ctx.scaleBy(x: 1, y: -1)
-            ctx.addPath(flippedPath)
-            ctx.setFillColor(NSColor.black.cgColor)
-            ctx.fillPath(using: .evenOdd)
-            return true
-        }
-        image.capInsets = NSEdgeInsets()
-        image.resizingMode = .stretch
-        return image
+        // The silhouette path is in flipped (top-left origin) coordinates; the bitmap is bottom-left.
+        var unflip = CGAffineTransform(translationX: 0, y: h).scaledBy(x: 1, y: -1)
+        let path = flippedPath.copy(using: &unflip) ?? flippedPath
+        return AlphaMask.image(size: CGSize(width: w, height: h), scale: scale, path: path)
     }
 }
 
@@ -1856,6 +1859,8 @@ private final class LauncherCenterButton: NSView {
     private let circleLayer = CALayer()
     private let symbolView = NSImageView()
     private var trackingArea: NSTrackingArea?
+    /// Rendered once per size and scale; `layout()` can run many times while the launcher is open.
+    private var circleMask: (diameter: CGFloat, scale: CGFloat, image: NSImage)?
     private var isHovered = false
     private var isPressed = false
     private var isDark = true
@@ -1932,7 +1937,12 @@ private final class LauncherCenterButton: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         buttonBackdropView.frame = bounds
-        buttonBackdropView.maskImage = Self.makeCircleMask(diameter: bounds.width)
+        let scale = AlphaMask.renderScale
+        if circleMask?.diameter != bounds.width || circleMask?.scale != scale {
+            let mask = Self.makeCircleMask(diameter: bounds.width, scale: scale)
+            circleMask = (bounds.width, scale, mask)
+            buttonBackdropView.maskImage = mask
+        }
         circleLayer.frame = bounds
         circleLayer.cornerRadius = bounds.width * 0.5
         let symDim = bounds.width * 0.52
@@ -1969,16 +1979,10 @@ private final class LauncherCenterButton: NSView {
         symbolView.contentTintColor = isDark ? NSColor.white.withAlphaComponent(0.92) : NSColor.labelColor
     }
 
-    private static func makeCircleMask(diameter: CGFloat) -> NSImage {
+    private static func makeCircleMask(diameter: CGFloat, scale: CGFloat) -> NSImage {
         let side = max(2, ceil(diameter))
-        let image = NSImage(size: NSSize(width: side, height: side), flipped: false) { rect in
-            NSColor.black.setFill()
-            NSBezierPath(ovalIn: rect).fill()
-            return true
-        }
-        image.capInsets = NSEdgeInsets()
-        image.resizingMode = .stretch
-        return image
+        let rect = CGRect(x: 0, y: 0, width: side, height: side)
+        return AlphaMask.image(size: rect.size, scale: scale, path: CGPath(ellipseIn: rect, transform: nil))
     }
 
     override func updateTrackingAreas() {

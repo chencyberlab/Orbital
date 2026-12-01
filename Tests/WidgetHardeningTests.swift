@@ -176,6 +176,49 @@ func runWidgetHardeningTests() async {
             assertFalse(wingView.rowViewForTesting(at: 0) === firstRow, "Changing the widget list rebuilds rows")
         }
 
+        runner.test("glass backdrop masks are single 8-bit alpha bitmaps with the right shape and orientation") {
+            /// Alpha (0...255) at pixel (x, y), with y counted from the top row.
+            func alpha(_ image: CGImage, _ x: Int, _ y: Int) -> UInt8? {
+                guard let data = image.dataProvider?.data, let bytes = CFDataGetBytePtr(data) else { return nil }
+                return bytes[y * image.bytesPerRow + x]
+            }
+            @MainActor func bitmap(_ image: NSImage) -> CGImage? {
+                image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            }
+
+            let scale = AlphaMask.renderScale
+            assertTrue(scale >= 1 && scale <= 3, "Render scale is clamped to a real backing scale")
+
+            // Unified (widget-wing) mask: the path arrives in flipped coordinates, so a band at flipped y 0...10
+            // must cover the TOP rows of the bitmap.
+            let band = CGPath(rect: CGRect(x: 0, y: 0, width: 100, height: 10), transform: nil)
+            let unified = LauncherRadialView.makeUnifiedMaskImage(size: CGSize(width: 100, height: 60), flippedPath: band, scale: 2)
+            assertEqual(unified.representations.count, 1, "One fixed bitmap, never re-rasterised per display")
+            assertEqual(unified.size, NSSize(width: 100, height: 60))
+            guard let u = bitmap(unified) else {
+                TestRunner.shared.recordFailure("Unified mask has no bitmap")
+                return
+            }
+            assertEqual(u.width, 200)
+            assertEqual(u.height, 120)
+            assertEqual(u.bitsPerPixel, 8, "Alpha-only: 1 byte per pixel instead of 4 (or 8 on HDR displays)")
+            assertTrue(u.colorSpace == nil, "Coverage only, no colour channels")
+            assertEqual(alpha(u, 100, 5), 255, "Top band is covered")
+            assertEqual(alpha(u, 100, 110), 0, "Bottom is clear")
+
+            // Donut mask (folder pages): ring covered, centre hole and corners clear.
+            let donut = LauncherRadialView.makeDonutMaskImage(outerDiameter: 100, holeRadius: 20, scale: 2)
+            guard let d = bitmap(donut) else {
+                TestRunner.shared.recordFailure("Donut mask has no bitmap")
+                return
+            }
+            assertEqual(d.width, 200)
+            assertEqual(d.bitsPerPixel, 8)
+            assertEqual(alpha(d, 100, 100), 0, "Centre hole is clear")
+            assertEqual(alpha(d, 100, 30), 255, "Ring is covered")
+            assertEqual(alpha(d, 3, 3), 0, "Corners outside the disc are clear")
+        }
+
         runner.test("widget rows support VoiceOver press, and the Sound row works as an adjustable slider") {
             let store = ConfigurationStore(configDirectory: makeTempDir("ax"))
             let appService = ApplicationService()

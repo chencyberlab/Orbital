@@ -310,9 +310,15 @@ func runVersioningBackupNetworkTests() async {
 
             gate.signal()
             assertTrue(await waitUntil(2) { log.all.count == 2 }, "The queued path is checked next")
-            gate.signal()
-            gate.signal()
-            assertTrue(await waitUntil(2) { service.waitForSlowPathChecksForTesting(timeout: 0) })
+            // Let the "server" answer whatever is still queued. How many checks that is depends on whether the
+            // background check had already picked up the first path when the second request arrived (3 or 4),
+            // so keep answering until the volume goes idle instead of counting.
+            let drained = await waitUntil(2) {
+                gate.signal()
+                return service.waitForSlowPathChecksForTesting(timeout: 0)
+            }
+            assertTrue(drained, "All queued checks finish once the server answers")
+            assertTrue(log.all.count <= 4, "Each queued path is checked at most twice, got \(log.all)")
 
             guard case .missing(let reason) = service.resolve(projects) else {
                 TestRunner.shared.recordFailure("After the check, a missing network path reports missing")
