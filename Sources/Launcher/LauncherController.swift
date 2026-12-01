@@ -135,6 +135,7 @@ public final class LauncherController {
         guard let token = stateMachine.beginClose() else { return }
         lastDismissReason = reason
         telemetryService.stopMonitoring()
+        windowController.endLaunchHandoff()
 
         if reason == .launchedApplication {
             windowController.clearSavedPreviousAppForLaunch()
@@ -257,12 +258,49 @@ public final class LauncherController {
 
         // Launch immediately without waiting for exit animation; do not restore old app over the launched app.
         windowController.clearSavedPreviousAppForLaunch()
+        let staysOpen = configuration.behavior.keepOpenAfterLaunch
+        if staysOpen {
+            windowController.beginLaunchHandoff(to: Self.launchHandoffTarget(for: reference, resolvedURL: resolution.resolvedURL))
+        }
         applicationService.launch(reference) { [weak self] result in
             if case .failure(let error) = result {
+                if staysOpen { self?.dismiss(reason: .systemEvent) }
                 self?.presentLaunchErrorAlert(error: error)
             }
         }
-        dismiss(reason: .launchedApplication)
+        finishOpeningItem(staysOpen: staysOpen)
+    }
+
+    /// Closes the launcher after an item was opened, or, with "Keep Orbital open after opening an item",
+    /// leaves it on screen ready for the next item.
+    private func finishOpeningItem(staysOpen: Bool) {
+        guard staysOpen else {
+            dismiss(reason: .launchedApplication)
+            return
+        }
+        // Start the next search afresh (a search that just opened its best match would otherwise linger).
+        if !windowController.radialView.searchQuery.isEmpty {
+            windowController.radialView.updateSearch("")
+        }
+    }
+
+    static func launchHandoffTarget(for reference: ApplicationReference, resolvedURL: URL?) -> LaunchHandoffTarget {
+        let bundleIdentifier = reference.bundleIdentifier.flatMap { $0.isEmpty ? nil : $0 }
+            ?? resolvedURL.flatMap { Bundle(url: $0)?.bundleIdentifier }
+        return LaunchHandoffTarget(bundleIdentifier: bundleIdentifier, bundlePath: resolvedURL?.standardizedFileURL.path)
+    }
+
+    /// The app expected to open a shortcut's target: the app itself for an `.app` bundle, otherwise the default handler.
+    private func launchHandoffTarget(forShortcutURL url: URL) -> LaunchHandoffTarget {
+        if url.isFileURL {
+            // Never let Launch Services inspect a file on a network share from the main thread.
+            if shortcutService.isSlowPath(url.path) { return .unknown }
+            if url.pathExtension.lowercased() == "app" {
+                return LaunchHandoffTarget(bundleIdentifier: Bundle(url: url)?.bundleIdentifier, bundlePath: url.standardizedFileURL.path)
+            }
+        }
+        guard let handler = NSWorkspace.shared.urlForApplication(toOpen: url) else { return .unknown }
+        return LaunchHandoffTarget(bundleIdentifier: Bundle(url: handler)?.bundleIdentifier, bundlePath: handler.standardizedFileURL.path)
     }
 
     private func presentMissingApplicationAlert(reference: ApplicationReference, resolution: ApplicationResolution, pageID: UUID) {
@@ -310,12 +348,17 @@ public final class LauncherController {
         }
 
         windowController.clearSavedPreviousAppForLaunch()
+        let staysOpen = configuration.behavior.keepOpenAfterLaunch
+        if staysOpen, let url = resolution.resolvedURL {
+            windowController.beginLaunchHandoff(to: launchHandoffTarget(forShortcutURL: url))
+        }
         shortcutService.launch(reference) { [weak self] result in
             if case .failure(let error) = result {
+                if staysOpen { self?.dismiss(reason: .systemEvent) }
                 self?.presentShortcutLaunchErrorAlert(error: error)
             }
         }
-        dismiss(reason: .launchedApplication)
+        finishOpeningItem(staysOpen: staysOpen)
     }
 
     private func presentMissingShortcutAlert(reference: ShortcutReference, resolution: ShortcutResolution, pageID: UUID) {

@@ -66,6 +66,9 @@ public final class LauncherRadialView: NSView {
     private var hoverTrackingArea: NSTrackingArea?
 
     public override var isFlipped: Bool { true }
+    /// The launcher can stay on screen without being the focused window (after opening an item with "Keep Orbital
+    /// open"), so the first click must act rather than only focusing the panel.
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -1593,6 +1596,7 @@ private final class LauncherItemView: NSView {
     private var isTrackingPress = false
 
     override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     init(
         itemLayout: ItemLayout,
@@ -1869,6 +1873,7 @@ private final class LauncherCenterButton: NSView {
     private var motionStyle: MotionStyle = .full
 
     override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)

@@ -220,6 +220,9 @@ private class WidgetRowBaseView: NSView {
     private var isHovered = false
     private var isPressed = false
 
+    /// Clicks act even when the launcher panel is not the key window (see `LauncherRadialView.acceptsFirstMouse`).
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override var isFlipped: Bool { true }
 
     init(widgetID: UUID, frame: CGRect) {
@@ -1380,6 +1383,7 @@ private final class QuickIconButton: NSView {
     private var accent: NSColor = .controlAccentColor
 
     override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     init(toolTip: String) {
         super.init(frame: .zero)

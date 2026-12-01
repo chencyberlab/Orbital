@@ -14,6 +14,7 @@ enum OrbitalTestEntry {
             runFolderNavigatorTests()
             runConfigurationStoreTests()
             runLauncherStateMachineTests()
+            runKeepOpenAfterLaunchTests()
             await runServicesIntegrationTests()
             runLauncherInteractionTests()
             await runSettingsModelTests()

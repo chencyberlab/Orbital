@@ -23,6 +23,8 @@ public final class LauncherWindowController: NSObject, NSWindowDelegate {
     private var previouslyActiveApp: NSRunningApplication?
     private var activeAnchorPoint: CGPoint = .zero
     private var currentScreenFrame: CGRect = .zero
+    /// Set while the launcher stays open after opening an item ("Keep Orbital open after opening an item").
+    private var launchHandoff: LaunchHandoff?
 
     public enum DismissReason: Equatable, Sendable {
         case escape
@@ -93,6 +95,7 @@ public final class LauncherWindowController: NSObject, NSWindowDelegate {
         capturePreviousApp: Bool,
         wingLayout: WidgetWingLayout? = nil
     ) {
+        launchHandoff = nil
         if capturePreviousApp {
             let frontmost = NSWorkspace.shared.frontmostApplication
             if frontmost?.processIdentifier != ProcessInfo.processInfo.processIdentifier {
@@ -186,6 +189,7 @@ public final class LauncherWindowController: NSObject, NSWindowDelegate {
     /// Finishes hiding the panel ONLY after exit animation completes, removing all temporary event monitors
     /// and restoring prior app focus when appropriate.
     public func finishHidingPanel(reason: DismissReason) {
+        launchHandoff = nil
         removeVisibilityMonitors()
         radialView.prepareForHiddenState()
         panel.orderOut(nil)
@@ -209,6 +213,25 @@ public final class LauncherWindowController: NSObject, NSWindowDelegate {
     public func clearSavedPreviousAppForLaunch() {
         previouslyActiveApp = nil
     }
+
+    /// Keeps the launcher on screen while `target` (the app that opens the item just launched) comes forward.
+    ///
+    /// Opening an item makes another app active, which would normally close the launcher (resign key / resign
+    /// active). While a handoff is in progress those no longer close it: the opened app comes to the front under
+    /// the ring, and the ring takes keyboard focus back (the panel is non-activating, so the opened app stays
+    /// frontmost). Any *other* app becoming active (e.g. ⌘-Tab) still closes the launcher.
+    public func beginLaunchHandoff(to target: LaunchHandoffTarget) {
+        var handoff = launchHandoff ?? LaunchHandoff()
+        handoff.add(target, now: Date())
+        launchHandoff = handoff
+    }
+
+    /// Ends any launch handoff; called as the launcher starts closing so focus changes no longer pull it back.
+    public func endLaunchHandoff() {
+        launchHandoff = nil
+    }
+
+    var isLaunchHandoffActiveForTesting: Bool { launchHandoff != nil }
 
     /// Forgets the app to re-activate on dismiss if it is one of `processIdentifiers`
     /// (e.g. the user just hid or quit it from the context menu).
@@ -235,7 +258,37 @@ public final class LauncherWindowController: NSObject, NSWindowDelegate {
 
     public func windowDidResignKey(_ notification: Notification) {
         guard panel.isVisible else { return }
+        if let handoff = launchHandoff {
+            // The opened app took keyboard focus (e.g. showed its first window); take it back. Anything else that
+            // takes focus is handled by the app-activation observer or the outside-click monitor.
+            if let front = NSWorkspace.shared.frontmostApplication,
+               handoff.accepts(bundleIdentifier: front.bundleIdentifier, bundlePath: front.bundleURL?.standardizedFileURL.path, now: Date()) {
+                reclaimKeyFocus()
+            }
+            return
+        }
         onDismissRequested?(.resignedFocus)
+    }
+
+    /// Makes the (non-activating) panel key again without activating Orbital, so typing and arrow keys keep
+    /// driving the ring while the opened app stays frontmost underneath.
+    private func reclaimKeyFocus() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.launchHandoff != nil, self.panel.isVisible, !self.panel.isKeyWindow,
+                  // A held button means a click elsewhere moved focus; the outside-click monitor closes the launcher.
+                  NSEvent.pressedMouseButtons == 0 else { return }
+            self.panel.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    private func handleApplicationActivated(processIdentifier: pid_t, bundleIdentifier: String?, bundlePath: String?) {
+        guard panel.isVisible, let handoff = launchHandoff,
+              processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+        if handoff.accepts(bundleIdentifier: bundleIdentifier, bundlePath: bundlePath, now: Date()) {
+            reclaimKeyFocus()
+        } else {
+            onDismissRequested?(.resignedFocus)
+        }
     }
 
     // MARK: - Event Monitors (Installed Only While Visible)
@@ -275,13 +328,25 @@ public final class LauncherWindowController: NSObject, NSWindowDelegate {
         appObservers.append(
             nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
-                    guard let self, self.panel.isVisible else { return }
+                    // During a launch handoff Orbital is expected to stop being the active app.
+                    guard let self, self.panel.isVisible, self.launchHandoff == nil else { return }
                     self.onDismissRequested?(.resignedFocus)
                 }
             }
         )
 
         let wnc = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(
+            wnc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+                guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+                let pid = app.processIdentifier
+                let bundleIdentifier = app.bundleIdentifier
+                let bundlePath = app.bundleURL?.standardizedFileURL.path
+                Task { @MainActor in
+                    self?.handleApplicationActivated(processIdentifier: pid, bundleIdentifier: bundleIdentifier, bundlePath: bundlePath)
+                }
+            }
+        )
         workspaceObservers.append(
             wnc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in

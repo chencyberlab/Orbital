@@ -116,6 +116,14 @@ public struct SettingsRootView: View {
                     Text("Anywhere on the ring highlights the closest icon, so there are no dead zones between icons.")
                 }
 
+                Toggle(isOn: Binding(
+                    get: { model.configuration.behavior.keepOpenAfterLaunch },
+                    set: { newVal in model.mutateConfiguration(actionName: "Change Behavior") { $0.behavior.keepOpenAfterLaunch = newVal } }
+                )) {
+                    Text("Keep Orbital open after opening an item")
+                    Text("The ring stays on screen after you open an app, website, or file, so you can open several in a row. Press ⎋, click outside, or press the shortcut again to close it.")
+                }
+
                 Toggle("Reset to Root page after closing", isOn: Binding(
                     get: { model.configuration.behavior.resetToRootOnDismiss },
                     set: { newVal in model.mutateConfiguration(actionName: "Change Behavior") { $0.behavior.resetToRootOnDismiss = newVal } }

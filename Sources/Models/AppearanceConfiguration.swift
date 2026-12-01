@@ -112,13 +112,17 @@ public struct BehaviorConfiguration: Codable, Equatable, Hashable, Sendable {
     public var showShortcutDestinationsInTooltips: Bool
     /// When on, any point on the disc selects the nearest icon (no dead zones between icons).
     public var magneticSelection: Bool
+    /// When on, the launcher stays on screen after opening an app, website, or file so several can be opened in a row.
+    /// Off by default: opening an item closes the launcher.
+    public var keepOpenAfterLaunch: Bool
 
     public static let `default` = BehaviorConfiguration(
         openingPosition: .cursor,
         resetToRootOnDismiss: true,
         showTooltips: true,
         showShortcutDestinationsInTooltips: true,
-        magneticSelection: true
+        magneticSelection: true,
+        keepOpenAfterLaunch: false
     )
 
     public init(
@@ -126,13 +130,15 @@ public struct BehaviorConfiguration: Codable, Equatable, Hashable, Sendable {
         resetToRootOnDismiss: Bool = true,
         showTooltips: Bool = true,
         showShortcutDestinationsInTooltips: Bool = true,
-        magneticSelection: Bool = true
+        magneticSelection: Bool = true,
+        keepOpenAfterLaunch: Bool = false
     ) {
         self.openingPosition = openingPosition
         self.resetToRootOnDismiss = resetToRootOnDismiss
         self.showTooltips = showTooltips
         self.showShortcutDestinationsInTooltips = showShortcutDestinationsInTooltips
         self.magneticSelection = magneticSelection
+        self.keepOpenAfterLaunch = keepOpenAfterLaunch
     }
 
     enum CodingKeys: String, CodingKey {
@@ -141,6 +147,7 @@ public struct BehaviorConfiguration: Codable, Equatable, Hashable, Sendable {
         case showTooltips
         case showShortcutDestinationsInTooltips
         case magneticSelection
+        case keepOpenAfterLaunch
     }
 
     /// Every field falls back to its default when missing or unrecognised, so configurations written by older
@@ -153,6 +160,7 @@ public struct BehaviorConfiguration: Codable, Equatable, Hashable, Sendable {
         self.showTooltips = (try? c.decodeIfPresent(Bool.self, forKey: .showTooltips)) ?? d.showTooltips
         self.showShortcutDestinationsInTooltips = (try? c.decodeIfPresent(Bool.self, forKey: .showShortcutDestinationsInTooltips)) ?? d.showShortcutDestinationsInTooltips
         self.magneticSelection = (try? c.decodeIfPresent(Bool.self, forKey: .magneticSelection)) ?? d.magneticSelection
+        self.keepOpenAfterLaunch = (try? c.decodeIfPresent(Bool.self, forKey: .keepOpenAfterLaunch)) ?? d.keepOpenAfterLaunch
     }
 }
 
