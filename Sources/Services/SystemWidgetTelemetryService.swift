@@ -274,6 +274,22 @@ public enum WidgetTelemetryFormatter {
         return String(format: "%.0f MB", mib)
     }
 
+    /// CPU usage as 0...1 for the System and CPU widgets' usage bars (estimated from the load average when the
+    /// usage sample is not available yet).
+    public static func cpuFraction(_ cpu: CPUTelemetry) -> Double {
+        if let usage = cpu.usagePercent {
+            return min(1, max(0, usage / 100.0))
+        }
+        return min(1, max(0, cpu.loadAverage1m / Double(max(1, cpu.activeCores))))
+    }
+
+    /// Log-scaled 0...1 activity for one direction of network traffic, for the Network widget's arrows:
+    /// 0 below ~0.5 KB/s (idle background chatter), ~0.25 at 1 KB/s, ~0.55 at 100 KB/s, 1 at ~10 MB/s.
+    public static func networkActivityLevel(bytesPerSecond: Double?) -> Double {
+        guard let rate = bytesPerSecond, rate >= 512 else { return 0 }
+        return min(1.0, max(0.15, log10(rate / 500.0) / 4.5))
+    }
+
     public static func formatNetworkSpeed(_ bytesPerSec: Double) -> String {
         let clamped = max(0, bytesPerSec)
         if clamped < 1_000 {

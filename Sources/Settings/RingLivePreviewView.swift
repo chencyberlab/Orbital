@@ -422,23 +422,21 @@ private struct PreviewWidgetRowView: View {
         case .battery:
             batteryRow
         case .system:
-            let cpuVal = snapshot.cpu.usagePercent ?? min(100, (snapshot.cpu.loadAverage1m / Double(max(1, snapshot.cpu.activeCores))) * 100)
-            let ramPct = Int(snapshot.memory.usagePercent.rounded())
-            metricWithBars(
+            let cpu = WidgetTelemetryFormatter.cpuFraction(snapshot.cpu)
+            let ram = snapshot.memory.usedFraction
+            metricWithUsageBars(
                 symbol: "cpu",
                 title: "System",
-                subtitle: "CPU \(Int(cpuVal.rounded()))% · RAM \(ramPct)%",
-                level: max(cpuVal / 100.0, snapshot.memory.usedFraction * 0.92),
-                barCount: 5
+                subtitle: "CPU \(Int((cpu * 100).rounded()))% · RAM \(Int(snapshot.memory.usagePercent.rounded()))%",
+                bars: [(cpu, cpuUsageColor(cpu)), (ram, capacityUsageColor(ram))]
             )
         case .cpu:
-            let cpuVal = snapshot.cpu.usagePercent ?? min(100, (snapshot.cpu.loadAverage1m / Double(max(1, snapshot.cpu.activeCores))) * 100)
-            metricWithBars(
+            let cpu = WidgetTelemetryFormatter.cpuFraction(snapshot.cpu)
+            metricWithUsageBars(
                 symbol: "gauge.with.dots.needle.67percent",
                 title: "CPU",
-                subtitle: "\(Int(cpuVal.rounded()))% · Load \(String(format: "%.2f", snapshot.cpu.loadAverage1m)) · \(snapshot.cpu.activeCores)c",
-                level: cpuVal / 100.0,
-                barCount: 5
+                subtitle: "\(Int((cpu * 100).rounded()))% · Load \(String(format: "%.2f", snapshot.cpu.loadAverage1m)) · \(snapshot.cpu.activeCores)c",
+                bars: [(cpu, cpuUsageColor(cpu))]
             )
         case .storage:
             let free = WidgetTelemetryFormatter.formatByteCapacity(snapshot.storage.freeBytes)
@@ -467,17 +465,13 @@ private struct PreviewWidgetRowView: View {
                 }
                 return "Connected · Measuring…"
             }()
-            let level: Double = {
-                guard net.isConnected, let d = net.downloadBytesPerSec, let u = net.uploadBytesPerSec else { return 0 }
-                let total = max(0, d + u)
-                return total < 512 ? 0 : min(1, max(0.15, log10(total / 500.0) / 4.5))
-            }()
-            metricWithBars(
+            let measured = net.isConnected && net.downloadBytesPerSec != nil && net.uploadBytesPerSec != nil
+            metricWithTrafficArrows(
                 symbol: net.interfaceKind.symbolName,
                 title: net.isConnected ? net.interfaceKind.displayName : "Network",
                 subtitle: sub,
-                level: level,
-                barCount: 4
+                downActivity: measured ? WidgetTelemetryFormatter.networkActivityLevel(bytesPerSecond: net.downloadBytesPerSec) : 0,
+                upActivity: measured ? WidgetTelemetryFormatter.networkActivityLevel(bytesPerSecond: net.uploadBytesPerSec) : 0
             )
         case .audio:
             let audio = snapshot.audio
@@ -600,11 +594,17 @@ private struct PreviewWidgetRowView: View {
         }
     }
 
-    private func metricWithBars(symbol: String, title: String, subtitle: String, level: Double, barCount: Int) -> some View {
-        let clamped = min(1.0, max(0.0, level))
-        let activeCount = clamped <= 0.02 ? 0 : max(1, Int(ceil(clamped * Double(barCount))))
-        let barColor: Color = clamped >= 0.88 ? .red : (clamped >= 0.72 ? .orange : accent)
-        return HStack(spacing: 10) {
+    // Same thresholds as the launcher's `WidgetUsageColor`.
+    private func cpuUsageColor(_ fraction: Double) -> Color {
+        fraction >= 0.88 ? .red : (fraction >= 0.72 ? .orange : accent)
+    }
+
+    private func capacityUsageColor(_ fraction: Double) -> Color {
+        fraction >= 0.90 ? .red : (fraction >= 0.80 ? .orange : accent)
+    }
+
+    private func metricHeader(symbol: String, title: String, subtitle: String) -> some View {
+        HStack(spacing: 10) {
             Image(systemName: symbol)
                 .font(.system(size: 18))
                 .foregroundStyle(primaryColor.opacity(0.86))
@@ -618,16 +618,45 @@ private struct PreviewWidgetRowView: View {
                     .foregroundStyle(secondaryColor)
                     .lineLimit(1)
             }
+        }
+    }
+
+    /// Short stacked usage bars at the trailing edge, in the subtitle's order (e.g. CPU above RAM).
+    private func metricWithUsageBars(symbol: String, title: String, subtitle: String, bars: [(fraction: Double, color: Color)]) -> some View {
+        HStack(spacing: 10) {
+            metricHeader(symbol: symbol, title: title, subtitle: subtitle)
             Spacer(minLength: 4)
-            HStack(alignment: .bottom, spacing: 2.5) {
-                ForEach(0..<barCount, id: \.self) { idx in
-                    let frac = CGFloat(idx + 1) / CGFloat(barCount)
-                    RoundedRectangle(cornerRadius: 1.5)
-                        .fill(idx < activeCount ? barColor.opacity(0.76 + 0.24 * Double(frac)) : trackColor)
-                        .frame(width: 3.5, height: 6 + 15 * frac)
+            VStack(spacing: 5) {
+                ForEach(bars.indices, id: \.self) { idx in
+                    let clamped = min(1.0, max(0.0, bars[idx].fraction))
+                    let barHeight: CGFloat = bars.count > 1 ? 5 : 6
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(trackColor)
+                        Capsule()
+                            .fill(LinearGradient(colors: [bars[idx].color.opacity(0.75), bars[idx].color], startPoint: .leading, endPoint: .trailing))
+                            .frame(width: clamped <= 0.005 ? 0 : max(barHeight, 32 * CGFloat(clamped)))
+                    }
+                    .frame(width: 32, height: barHeight)
                 }
             }
-            .frame(height: 21, alignment: .bottom)
+        }
+    }
+
+    /// Download and upload arrows that brighten with traffic (idle arrows stay faint).
+    private func metricWithTrafficArrows(symbol: String, title: String, subtitle: String, downActivity: Double, upActivity: Double) -> some View {
+        func arrow(_ name: String, _ activity: Double) -> some View {
+            Image(systemName: name)
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(activity > 0 ? accent.opacity(0.5 + 0.5 * activity) : (isDark ? Color.white.opacity(0.24) : Color.black.opacity(0.20)))
+                .frame(width: 11)
+        }
+        return HStack(spacing: 10) {
+            metricHeader(symbol: symbol, title: title, subtitle: subtitle)
+            Spacer(minLength: 4)
+            HStack(spacing: 2) {
+                arrow("arrow.down", downActivity)
+                arrow("arrow.up", upActivity)
+            }
         }
     }
 

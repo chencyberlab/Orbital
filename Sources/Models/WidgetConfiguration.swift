@@ -110,6 +110,8 @@ public enum WidgetPlacement: String, Codable, CaseIterable, Identifiable, Hashab
 public enum WidgetPanelStyle: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
     /// Panel fused to the ring: its straight top and bottom edges run directly into the circle.
     case connected
+    /// Panel that curves around the ring with an even, see-through gap between them (like the ring's centre hole).
+    case orbiting
     /// Separate matching glass/solid card floating beside the ring.
     case floating
 
@@ -118,6 +120,7 @@ public enum WidgetPanelStyle: String, Codable, CaseIterable, Identifiable, Hasha
     public var displayName: String {
         switch self {
         case .connected: return "Connected Wing"
+        case .orbiting: return "Orbiting Wing"
         case .floating: return "Floating Card"
         }
     }

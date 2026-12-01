@@ -66,6 +66,102 @@ func runWidgetHardeningTests() async {
             }
         }
 
+        runner.test("orbiting wing follows the ring with an even see-through gap on both sides") {
+            let engine = RingLayoutEngine()
+            let page = OrbitalPage(name: "Root", rings: [OrbitalRing(name: "Inner", items: makeApps(12, prefix: "App"))])
+            let ring = engine.layout(page: page, appearance: .default, availableBounds: screen)
+            let widgets = enabledWidgets([.battery, .system, .storage, .network], style: .orbiting)
+            for side in [WidgetHorizontalSide.right, .left] {
+                guard let wing = WidgetWingLayout.compute(ringLayout: ring, widgets: widgets, side: side) else {
+                    TestRunner.shared.recordFailure("Expected wing for \(side)")
+                    continue
+                }
+                assertEqual(wing.neckGap, WidgetWingLayout.orbitingGap)
+                assertTrue(wing.wingFrame.height < wing.outerDiscRadius * 2, "Test premise: panel shorter than the ring")
+                let outer = wing.outerSilhouettePath()
+                let gapRadius = wing.outerDiscRadius + wing.neckGap * 0.5
+                let panelRadius = wing.outerDiscRadius + wing.neckGap + 4
+                let towardPanel: CGFloat = side == .right ? 1 : -1
+                // Sample along the panel's curved edge, staying clear of the rounded tips at its top and bottom.
+                let halfSpan = wing.wingFrame.height * 0.5 - WidgetWingLayout.orbitingJoinRadius - 6
+                for dy in stride(from: -halfSpan, through: halfSpan, by: halfSpan / 4) {
+                    let y = wing.wingFrame.midY + dy
+                    let gapPoint = CGPoint(x: wing.discCenter.x + towardPanel * sqrt(gapRadius * gapRadius - pow(y - wing.discCenter.y, 2)), y: y)
+                    let panelPoint = CGPoint(x: wing.discCenter.x + towardPanel * sqrt(panelRadius * panelRadius - pow(y - wing.discCenter.y, 2)), y: y)
+                    assertFalse(outer.contains(gapPoint), "Gap is see-through at dy=\(Int(dy)) (\(side))")
+                    assertFalse(wing.contains(point: gapPoint, holeRadius: 30, isAtRoot: true), "Clicks in the gap are outside (\(side))")
+                    assertFalse(wing.isPointInWidgetArea(gapPoint))
+                    assertTrue(outer.contains(panelPoint), "Panel starts just past the gap at dy=\(Int(dy)) (\(side))")
+                    assertTrue(wing.contains(point: panelPoint, holeRadius: 30, isAtRoot: true), "Hit testing matches the drawn edge (\(side))")
+                    assertTrue(wing.isPointInWidgetArea(panelPoint))
+                }
+                // Widget rows never sit in (or past) the gap.
+                for row in wing.rows {
+                    for corner in [CGPoint(x: row.frame.minX, y: row.frame.minY), CGPoint(x: row.frame.maxX, y: row.frame.minY),
+                                   CGPoint(x: row.frame.minX, y: row.frame.maxY), CGPoint(x: row.frame.maxX, y: row.frame.maxY)] {
+                        let distance = hypot(corner.x - wing.discCenter.x, corner.y - wing.discCenter.y)
+                        assertTrue(distance > wing.orbitingCutRadius + 4, "Row \(row.item.kind) clears the gap (\(side))")
+                    }
+                }
+                // The inset border path keeps the same gap.
+                assertFalse(wing.outerSilhouettePath(inset: 0.5).contains(
+                    CGPoint(x: wing.discCenter.x + towardPanel * gapRadius, y: wing.discCenter.y)
+                ))
+            }
+        }
+
+        runner.test("orbiting wing outlines stay cheap enough for the live Settings preview") {
+            let engine = RingLayoutEngine()
+            let page = OrbitalPage(name: "Root", rings: [OrbitalRing(name: "Inner", items: makeApps(12, prefix: "App"))])
+            let ring = engine.layout(page: page, appearance: .default, availableBounds: screen)
+            guard let wing = WidgetWingLayout.compute(
+                ringLayout: ring,
+                widgets: enabledWidgets([.battery, .system, .storage, .network, .clock], style: .orbiting),
+                side: .right
+            ) else {
+                TestRunner.shared.recordFailure("Expected wing")
+                return
+            }
+            let iterations = 40
+            let start = CFAbsoluteTimeGetCurrent()
+            for _ in 0..<iterations {
+                _ = wing.donutSilhouettePath(holeRadius: 40)
+                _ = wing.outerSilhouettePath(inset: 0.5)
+            }
+            let avgMs = (CFAbsoluteTimeGetCurrent() - start) * 1000 / Double(iterations)
+            print(String(format: "    [Perf] orbiting outline (donut + border): avg=%.2f ms", avgMs))
+            assertTrue(avgMs < 8, "Orbiting outline took \(avgMs) ms")
+        }
+
+        runner.test("orbiting style round-trips, and configs from older or newer versions still load") {
+            var cfg = WidgetConfiguration.default
+            cfg.style = .orbiting
+            let decoded = try JSONDecoder().decode(WidgetConfiguration.self, from: JSONEncoder().encode(cfg))
+            assertEqual(decoded.style, .orbiting)
+            let unknown = try JSONDecoder().decode(WidgetConfiguration.self, from: Data(#"{"style": "spiral"}"#.utf8))
+            assertEqual(unknown.style, .connected, "An unknown style falls back to the default")
+            assertEqual(WidgetPanelStyle.allCases, [.connected, .orbiting, .floating], "Settings picker order")
+        }
+
+        runner.test("usage bars and traffic arrows read the right levels") {
+            func cpu(_ usage: Double?, load: Double = 0, cores: Int = 8) -> CPUTelemetry {
+                CPUTelemetry(usagePercent: usage, userPercent: nil, systemPercent: nil, activeCores: cores, loadAverage1m: load)
+            }
+            assertApproxEqual(CGFloat(WidgetTelemetryFormatter.cpuFraction(cpu(14))), 0.14, accuracy: 0.0001)
+            assertEqual(WidgetTelemetryFormatter.cpuFraction(cpu(140)), 1)
+            assertApproxEqual(CGFloat(WidgetTelemetryFormatter.cpuFraction(cpu(nil, load: 2, cores: 8))), 0.25, accuracy: 0.0001,
+                              "Falls back to load per core before the first usage sample")
+
+            let level = WidgetTelemetryFormatter.networkActivityLevel
+            assertEqual(level(nil), 0, "Not measured yet: arrows stay idle")
+            assertEqual(level(229), 0, "Background chatter (a few hundred B/s) reads as idle")
+            let rates: [Double] = [1_000, 10_000, 100_000, 1_000_000, 10_000_000]
+            let levels = rates.map { level($0) }
+            assertTrue(levels.allSatisfy { $0 >= 0.15 && $0 <= 1 }, "\(levels)")
+            assertTrue(zip(levels, levels.dropFirst()).allSatisfy { $0 < $1 }, "More traffic is always brighter: \(levels)")
+            assertEqual(level(1_000_000_000), 1)
+        }
+
         runner.test("ring bounds reserve room for the side panel only when widgets are visible") {
             let off = WidgetWingLayout.ringBounds(forScreenVisibleFrame: screen, widgets: .default)
             assertEqual(off, screen, "Widgets off: the ring keeps the whole screen")

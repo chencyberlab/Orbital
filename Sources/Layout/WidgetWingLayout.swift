@@ -15,7 +15,7 @@ public struct WidgetRowLayout: Identifiable, Equatable, Sendable {
 }
 
 /// Pure, deterministic geometry composing a `PageLayoutResult` (the circular ring)
-/// with an optional side widget panel (either organically fused or floating beside the ring).
+/// with an optional side widget panel (fused to the ring, curving around it with a gap, or floating beside it).
 /// All coordinates live in flipped (top-left origin) space matching `RingLayoutEngine`.
 public struct WidgetWingLayout: Equatable, Sendable {
     public let side: WidgetHorizontalSide
@@ -31,6 +31,19 @@ public struct WidgetWingLayout: Equatable, Sendable {
 
     public static let connectedNeckGap: CGFloat = 6
     public static let floatingGap: CGFloat = 14
+    /// Even gap between the ring and an `.orbiting` panel, all along the panel's curved inner edge.
+    public static let orbitingGap: CGFloat = 12
+    /// Rounds the points where an `.orbiting` panel's curved inner edge meets its straight top and bottom edges.
+    static let orbitingJoinRadius: CGFloat = 7
+
+    /// Horizontal space between the ring and the panel (at the panel's vertical middle for `.orbiting`).
+    public static func neckGap(for style: WidgetPanelStyle) -> CGFloat {
+        switch style {
+        case .connected: return connectedNeckGap
+        case .orbiting: return orbitingGap
+        case .floating: return floatingGap
+        }
+    }
 
     /// Picks `.right` or `.left` based on the user's placement preference and available screen room around the cursor.
     public static func resolveSide(
@@ -46,7 +59,7 @@ public struct WidgetWingLayout: Equatable, Sendable {
         case .left:
             return .left
         case .auto:
-            let gap = widgets.style == .connected ? connectedNeckGap : floatingGap
+            let gap = neckGap(for: widgets.style)
             let neededRight = ringLayout.outerDiscRadius + gap + widgets.panelWidth.pointWidth + RingLayoutEngine.screenEdgeMargin
             let roomRight = usableScreenFrame.maxX - anchorPoint.x
             let roomLeft = anchorPoint.x - usableScreenFrame.minX
@@ -61,7 +74,7 @@ public struct WidgetWingLayout: Equatable, Sendable {
     /// beside the panel instead of being clamped off-screen. Returns `screenVisibleFrame` when widgets are off.
     public static func ringBounds(forScreenVisibleFrame screenVisibleFrame: CGRect, widgets: WidgetConfiguration) -> CGRect {
         guard widgets.isEffectivelyVisible else { return screenVisibleFrame }
-        let gap = widgets.style == .connected ? connectedNeckGap : floatingGap
+        let gap = neckGap(for: widgets.style)
         let reservedWidth = gap + widgets.panelWidth.pointWidth
         return CGRect(
             x: screenVisibleFrame.minX,
@@ -82,7 +95,7 @@ public struct WidgetWingLayout: Equatable, Sendable {
         let items = Array(widgets.items.prefix(WidgetConfiguration.maxWidgetCount))
         let topPadding: CGFloat = 14
         let bottomPadding: CGFloat = 14
-        let innerPadding: CGFloat = widgets.style == .connected ? 16 : 15
+        let innerPadding: CGFloat = widgets.style == .floating ? 15 : 16
         let outerPadding: CGFloat = 15
         let rowSpacing: CGFloat = items.count >= 5 ? 6 : 7
 
@@ -90,7 +103,7 @@ public struct WidgetWingLayout: Equatable, Sendable {
             + rowSpacing * CGFloat(max(0, items.count - 1))
         let wingHeight = ceil(max(92, contentHeight + topPadding + bottomPadding))
         let wingWidth = widgets.panelWidth.pointWidth
-        let neckGap: CGFloat = widgets.style == .connected ? connectedNeckGap : floatingGap
+        let neckGap = neckGap(for: widgets.style)
 
         let discDiameter = ringLayout.outerDiscRadius * 2.0
         let composedWidth = ceil(discDiameter + neckGap + wingWidth)
@@ -186,6 +199,7 @@ public struct WidgetWingLayout: Equatable, Sendable {
     ///
     /// `.connected` is the plain union of the disc and a rounded panel whose inner end tucks under the ring,
     /// so the panel's top and bottom edges run straight into the circle (no curved neck).
+    /// `.orbiting` keeps the disc and a separate panel whose inner edge follows the ring at an even gap.
     /// `.floating` keeps the disc and a separate rounded card side by side.
     public func outerSilhouettePath(inset: CGFloat = 0) -> CGPath {
         let disc = discPath(inset: inset)
@@ -193,7 +207,7 @@ public struct WidgetWingLayout: Equatable, Sendable {
         switch style {
         case .connected:
             return disc.union(panel)
-        case .floating:
+        case .orbiting, .floating:
             let path = CGMutablePath()
             path.addPath(disc)
             path.addPath(panel)
@@ -247,11 +261,12 @@ public struct WidgetWingLayout: Equatable, Sendable {
 
     /// The rounded panel behind the widget rows. For `.connected` it extends under the ring to the disc centre
     /// (hidden by the disc wherever the panel is shorter than the ring), giving straight joins into the circle.
+    /// `.orbiting` uses the same rectangle with the ring plus the gap cut out of it (see `orbitingCutRadius`).
     func panelRect(inset: CGFloat = 0) -> CGRect {
         switch style {
         case .floating:
             return wingFrame.insetBy(dx: inset, dy: inset)
-        case .connected:
+        case .connected, .orbiting:
             let minX: CGFloat
             let maxX: CGFloat
             switch side {
@@ -271,11 +286,37 @@ public struct WidgetWingLayout: Equatable, Sendable {
         }
     }
 
-    private func panelPath(inset: CGFloat) -> CGPath {
+    /// Radius of the circle cut out of an `.orbiting` panel: the ring plus the gap, so the gap is even all along.
+    var orbitingCutRadius: CGFloat { outerDiscRadius + neckGap }
+
+    private func roundedPanelPath(inset: CGFloat) -> CGPath {
         let rect = panelRect(inset: inset)
         // CGPath(roundedRect:) requires each corner radius to fit within half the rect.
         let radius = max(0, min(wingCornerRadius - inset, rect.width * 0.5, rect.height * 0.5))
         return CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+    }
+
+    private func panelPath(inset: CGFloat) -> CGPath {
+        let rounded = roundedPanelPath(inset: inset)
+        guard style == .orbiting else { return rounded }
+        let r = orbitingCutRadius + inset
+        let cut = CGPath(
+            ellipseIn: CGRect(x: discCenter.x - r, y: discCenter.y - r, width: r * 2, height: r * 2),
+            transform: nil
+        )
+        return Self.roundingConvexCorners(of: rounded.subtracting(cut), radius: Self.orbitingJoinRadius)
+    }
+
+    /// Rounds every convex corner of `path` to at least `radius` (a morphological opening: shrink by `radius`, then
+    /// grow back). Curves and corners already rounder than `radius`, and all concave edges, are unchanged, so only the
+    /// sharp points where the curved cut meets the panel's straight edges are softened.
+    static func roundingConvexCorners(of path: CGPath, radius: CGFloat) -> CGPath {
+        guard radius > 0, !path.isEmpty else { return path }
+        let band = path.copy(strokingWithWidth: radius * 2, lineCap: .round, lineJoin: .round, miterLimit: 10)
+        let shrunk = path.subtracting(band)
+        guard !shrunk.isEmpty else { return path }
+        let regrowth = shrunk.copy(strokingWithWidth: radius * 2, lineCap: .round, lineJoin: .round, miterLimit: 10)
+        return shrunk.union(regrowth)
     }
 
     private func discPath(inset: CGFloat) -> CGPath {
@@ -286,9 +327,14 @@ public struct WidgetWingLayout: Equatable, Sendable {
         )
     }
 
+    /// Cheap enough for every mouse move: the `.orbiting` cut is checked by distance instead of building its path
+    /// (the rounded joins differ from this by a fraction of a point).
     private func panelContains(_ point: CGPoint) -> Bool {
         let rect = panelRect()
         guard rect.contains(point) else { return false }
-        return panelPath(inset: 0).contains(point)
+        if style == .orbiting, hypot(point.x - discCenter.x, point.y - discCenter.y) <= orbitingCutRadius {
+            return false
+        }
+        return roundedPanelPath(inset: 0).contains(point)
     }
 }

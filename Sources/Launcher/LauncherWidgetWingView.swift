@@ -565,7 +565,20 @@ private final class BatteryGlyphView: NSView {
     }
 }
 
-// MARK: - System (CPU & RAM) & CPU-Only Widgets with 5-Bar Equalizer
+// MARK: - System (CPU & RAM) & CPU-Only Widgets with Usage Bars
+
+/// Bar colours for usage levels, shared by every widget that shows a usage bar.
+enum WidgetUsageColor {
+    /// CPU: busy from 72%, critical from 88%.
+    static func cpu(_ fraction: Double, accent: NSColor) -> NSColor {
+        fraction >= 0.88 ? .systemRed : (fraction >= 0.72 ? .systemOrange : accent)
+    }
+
+    /// Memory and storage: busy from 80%, critical from 90%.
+    static func capacity(_ fraction: Double, accent: NSColor) -> NSColor {
+        fraction >= 0.90 ? .systemRed : (fraction >= 0.80 ? .systemOrange : accent)
+    }
+}
 
 @MainActor
 private final class SystemMetricRowView: WidgetRowBaseView {
@@ -578,7 +591,9 @@ private final class SystemMetricRowView: WidgetRowBaseView {
     private let iconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
     private let subtitleLabel = NSTextField(labelWithString: "")
-    private let barMeter = SignalBarsView(barCount: 5)
+    /// Trailing usage bars in the subtitle's order: CPU on top, RAM below (System only).
+    private let cpuBar = GradientProgressBarView()
+    private let ramBar = GradientProgressBarView()
 
     init(widgetID: UUID, mode: Mode, frame: CGRect) {
         self.mode = mode
@@ -598,7 +613,10 @@ private final class SystemMetricRowView: WidgetRowBaseView {
         subtitleLabel.lineBreakMode = .byTruncatingTail
         addSubview(subtitleLabel)
 
-        addSubview(barMeter)
+        addSubview(cpuBar)
+        if mode == .combinedSystem {
+            addSubview(ramBar)
+        }
 
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
@@ -612,42 +630,29 @@ private final class SystemMetricRowView: WidgetRowBaseView {
         setTint(iconView, iconTintColor)
         titleLabel.textColor = primaryTextColor
         subtitleLabel.textColor = secondaryTextColor
-        barMeter.inactiveColor = trackColor
-        barMeter.activeColor = accent
+        for bar in [cpuBar, ramBar] {
+            bar.trackColor = trackColor
+            bar.accentColor = accent
+        }
     }
 
     override func update(with snapshot: SystemTelemetrySnapshot) {
-        let cpuText: String
-        let cpuFraction: Double
-        if let usage = snapshot.cpu.usagePercent {
-            cpuText = "\(Int(usage.rounded()))%"
-            cpuFraction = usage / 100.0
-        } else {
-            let estimated = min(100, max(0, (snapshot.cpu.loadAverage1m / Double(max(1, snapshot.cpu.activeCores))) * 100.0))
-            cpuText = "\(Int(estimated.rounded()))%"
-            cpuFraction = estimated / 100.0
-        }
+        let cpuFraction = WidgetTelemetryFormatter.cpuFraction(snapshot.cpu)
+        let cpuText = "\(Int((cpuFraction * 100).rounded()))%"
 
-        let level: Double
         switch mode {
         case .combinedSystem:
+            let ramFraction = snapshot.memory.usedFraction
             let ramPct = Int(snapshot.memory.usagePercent.rounded())
             setText(subtitleLabel, "CPU \(cpuText) · RAM \(ramPct)%")
-            level = max(cpuFraction, snapshot.memory.usedFraction * 0.92)
+            ramBar.fraction = CGFloat(ramFraction)
+            ramBar.accentColor = WidgetUsageColor.capacity(ramFraction, accent: accent)
         case .cpuOnly:
             let load = String(format: "%.2f", snapshot.cpu.loadAverage1m)
             setText(subtitleLabel, "\(cpuText) · Load \(load) · \(snapshot.cpu.activeCores)c")
-            level = cpuFraction
         }
-
-        barMeter.level = CGFloat(min(1.0, max(0.0, level)))
-        if level >= 0.88 {
-            barMeter.activeColor = .systemRed
-        } else if level >= 0.72 {
-            barMeter.activeColor = .systemOrange
-        } else {
-            barMeter.activeColor = accent
-        }
+        cpuBar.fraction = CGFloat(cpuFraction)
+        cpuBar.accentColor = WidgetUsageColor.cpu(cpuFraction, accent: accent)
 
         setAccessibilityLabelIfChanged("\(titleLabel.stringValue), \(subtitleLabel.stringValue)")
     }
@@ -656,62 +661,21 @@ private final class SystemMetricRowView: WidgetRowBaseView {
         super.layout()
         let midY = bounds.height * 0.5
         iconView.frame = CGRect(x: 2, y: (midY - 12).rounded(), width: 25, height: 24)
-        let meterW: CGFloat = 30
-        barMeter.frame = CGRect(x: bounds.width - meterW, y: (midY - 11).rounded(), width: meterW, height: 22)
+        let meterW: CGFloat = 32
+        let meterX = bounds.width - meterW
+        switch mode {
+        case .combinedSystem:
+            let barH: CGFloat = 5
+            let spacing: CGFloat = 5
+            cpuBar.frame = CGRect(x: meterX, y: (midY - spacing * 0.5 - barH).rounded(), width: meterW, height: barH)
+            ramBar.frame = CGRect(x: meterX, y: (midY + spacing * 0.5).rounded(), width: meterW, height: barH)
+        case .cpuOnly:
+            cpuBar.frame = CGRect(x: meterX, y: (midY - 3).rounded(), width: meterW, height: 6)
+        }
         let textX: CGFloat = 38
         let textW = max(40, bounds.width - textX - meterW - 8)
         titleLabel.frame = CGRect(x: textX, y: 4, width: textW, height: 17)
         subtitleLabel.frame = CGRect(x: textX, y: 22, width: textW, height: 16)
-    }
-}
-
-/// Ascending 5-bar signal/utilization visualizer matching the demo image aesthetic.
-@MainActor
-private final class SignalBarsView: NSView {
-    private let barCount: Int
-    var level: CGFloat = 0.5 { didSet { if level != oldValue { needsDisplay = true } } }
-    var activeColor: NSColor = .systemPurple { didSet { if activeColor != oldValue { needsDisplay = true } } }
-    var inactiveColor: NSColor = NSColor.white.withAlphaComponent(0.16) { didSet { if inactiveColor != oldValue { needsDisplay = true } } }
-
-    override var isFlipped: Bool { true }
-
-    init(barCount: Int = 5) {
-        self.barCount = max(3, barCount)
-        super.init(frame: .zero)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        ctx.setAllowsAntialiasing(true)
-        ctx.setShouldAntialias(true)
-
-        let gap: CGFloat = 2.5
-        let barW = max(2.5, (bounds.width - gap * CGFloat(barCount - 1)) / CGFloat(barCount))
-        let activeBars = level <= 0.02 ? 0 : max(1, Int(ceil(level * CGFloat(barCount))))
-
-        for idx in 0..<barCount {
-            let frac = CGFloat(idx + 1) / CGFloat(barCount)
-            let h = max(5, bounds.height * (0.28 + 0.72 * frac))
-            let x = CGFloat(idx) * (barW + gap)
-            let y = bounds.height - h
-            let rect = CGRect(x: x, y: y, width: barW, height: h)
-            let path = CGPath(roundedRect: rect, cornerWidth: barW * 0.48, cornerHeight: barW * 0.48, transform: nil)
-            let isLit = idx < activeBars
-            if isLit {
-                let brightnessBoost = CGFloat(idx) / CGFloat(max(1, barCount - 1))
-                let color = activeColor.withAlphaComponent(0.76 + 0.24 * brightnessBoost)
-                ctx.setFillColor(color.cgColor)
-            } else {
-                ctx.setFillColor(inactiveColor.cgColor)
-            }
-            ctx.addPath(path)
-            ctx.fillPath()
-        }
     }
 }
 
@@ -783,13 +747,7 @@ private final class BarMetricRowView: WidgetRowBaseView {
         }
 
         progressBar.fraction = CGFloat(fraction)
-        if fraction >= 0.90 {
-            progressBar.accentColor = .systemRed
-        } else if fraction >= 0.80 {
-            progressBar.accentColor = .systemOrange
-        } else {
-            progressBar.accentColor = accent
-        }
+        progressBar.accentColor = WidgetUsageColor.capacity(fraction, accent: accent)
 
         setAccessibilityLabelIfChanged("\(titleLabel.stringValue), \(subtitleLabel.stringValue)")
     }
@@ -867,7 +825,9 @@ private final class NetworkWidgetRowView: WidgetRowBaseView {
     private let iconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "Network")
     private let subtitleLabel = NSTextField(labelWithString: "")
-    private let meter = SignalBarsView(barCount: 4)
+    /// Download and upload activity, in the subtitle's order (↓ then ↑); each brightens with its traffic.
+    private let downArrow = NSImageView()
+    private let upArrow = NSImageView()
 
     override init(widgetID: UUID, frame: CGRect) {
         super.init(widgetID: widgetID, frame: frame)
@@ -885,7 +845,10 @@ private final class NetworkWidgetRowView: WidgetRowBaseView {
         subtitleLabel.lineBreakMode = .byTruncatingTail
         addSubview(subtitleLabel)
 
-        addSubview(meter)
+        for arrow in [downArrow, upArrow] {
+            arrow.imageScaling = .scaleProportionallyDown
+            addSubview(arrow)
+        }
 
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
@@ -896,8 +859,16 @@ private final class NetworkWidgetRowView: WidgetRowBaseView {
         super.applyStyle(isDark: isDark, accent: accent, motionStyle: motionStyle)
         titleLabel.textColor = primaryTextColor
         subtitleLabel.textColor = secondaryTextColor
-        meter.inactiveColor = trackColor
-        meter.activeColor = accent
+        setSymbol(downArrow, "arrow.down", pointSize: 12, weight: .bold)
+        setSymbol(upArrow, "arrow.up", pointSize: 12, weight: .bold)
+    }
+
+    /// Idle arrows stay faintly visible; active ones take the accent colour, brighter with more traffic.
+    private func arrowColor(activity: Double) -> NSColor {
+        guard activity > 0 else {
+            return isDark ? NSColor.white.withAlphaComponent(0.24) : NSColor.black.withAlphaComponent(0.20)
+        }
+        return accent.withAlphaComponent(0.5 + 0.5 * CGFloat(activity))
     }
 
     override func update(with snapshot: SystemTelemetrySnapshot) {
@@ -906,21 +877,21 @@ private final class NetworkWidgetRowView: WidgetRowBaseView {
         setTint(iconView, net.isConnected ? iconTintColor : secondaryTextColor)
 
         setText(titleLabel, net.isConnected ? net.interfaceKind.displayName : "Network")
+        var downActivity = 0.0
+        var upActivity = 0.0
         if !net.isConnected {
             setText(subtitleLabel, "Offline")
-            meter.level = 0
         } else if let down = net.downloadBytesPerSec, let up = net.uploadBytesPerSec {
             let downStr = WidgetTelemetryFormatter.formatNetworkSpeed(down)
             let upStr = WidgetTelemetryFormatter.formatNetworkSpeed(up)
             setText(subtitleLabel, "↓ \(downStr) · ↑ \(upStr)")
-            // Logarithmic activity scaling (1 KB/s -> ~0.25, 100 KB/s -> ~0.55, 10 MB/s -> ~1.0).
-            let totalBytes = max(0, down + up)
-            let logLevel = totalBytes < 512 ? 0.0 : min(1.0, max(0.15, log10(totalBytes / 500.0) / 4.5))
-            meter.level = CGFloat(logLevel)
+            downActivity = WidgetTelemetryFormatter.networkActivityLevel(bytesPerSecond: down)
+            upActivity = WidgetTelemetryFormatter.networkActivityLevel(bytesPerSecond: up)
         } else {
             setText(subtitleLabel, "Connected · Measuring…")
-            meter.level = 0.2
         }
+        setTint(downArrow, arrowColor(activity: downActivity))
+        setTint(upArrow, arrowColor(activity: upActivity))
 
         let tip = net.localIPAddress.map { "Open Network Settings (\($0))" } ?? "Open Network Settings"
         if toolTip != tip {
@@ -933,8 +904,12 @@ private final class NetworkWidgetRowView: WidgetRowBaseView {
         super.layout()
         let midY = bounds.height * 0.5
         iconView.frame = CGRect(x: 2, y: (midY - 12).rounded(), width: 25, height: 24)
-        let meterW: CGFloat = 24
-        meter.frame = CGRect(x: bounds.width - meterW, y: (midY - 10).rounded(), width: meterW, height: 20)
+        let arrowW: CGFloat = 11
+        let arrowSpacing: CGFloat = 2
+        let meterW = arrowW * 2 + arrowSpacing
+        let arrowY = (midY - 8).rounded()
+        downArrow.frame = CGRect(x: bounds.width - meterW, y: arrowY, width: arrowW, height: 16)
+        upArrow.frame = CGRect(x: bounds.width - arrowW, y: arrowY, width: arrowW, height: 16)
         let textX: CGFloat = 38
         let textW = max(40, bounds.width - textX - meterW - 6)
         titleLabel.frame = CGRect(x: textX, y: 4, width: textW, height: 17)
