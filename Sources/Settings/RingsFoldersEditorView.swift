@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 @MainActor
 private final class RingsFoldersEditorState: ObservableObject {
     @Published var appPickerTargetRingID: UUID?
+    @Published var shortcutSheetMode: ShortcutEditorSheetMode?
     @Published var newFolderTargetRingID: UUID?
     @Published var newFolderName = ""
     @Published var newFolderSymbol = "folder.fill"
@@ -179,6 +180,28 @@ public struct RingsFoldersEditorView: View {
                     }
                 )
             }
+        }
+        .sheet(item: $viewState.shortcutSheetMode) { mode in
+            ShortcutEditorSheetView(
+                model: model,
+                mode: mode,
+                onSave: { reference in
+                    let saved: Bool
+                    switch mode {
+                    case .create(let ringID, let pageID):
+                        saved = model.addShortcut(reference, toRing: ringID, onPage: pageID) != nil
+                    case .edit(let itemID, _):
+                        saved = model.updateShortcut(itemID: itemID, with: reference)
+                    }
+                    if saved {
+                        viewState.shortcutSheetMode = nil
+                    }
+                    return saved
+                },
+                onCancel: {
+                    viewState.shortcutSheetMode = nil
+                }
+            )
         }
         .sheet(isPresented: Binding(
             get: { viewState.newFolderTargetRingID != nil },
@@ -381,7 +404,7 @@ public struct RingsFoldersEditorView: View {
                         }
                         .controlSize(.small)
                         .popover(isPresented: $viewState.showFolderIconPopover, arrowEdge: .bottom) {
-                            FolderIconPickerGridView(
+                            OrbitalSymbolPickerGridView(
                                 selectedSymbol: selectedPage.customIconFilename == nil ? (selectedPage.symbolName ?? "folder.fill") : "",
                                 searchQuery: $viewState.iconSearchQuery,
                                 onSelect: { sym in
@@ -423,7 +446,7 @@ public struct RingsFoldersEditorView: View {
                         VStack(spacing: 8) {
                             Text("This page has no rings.")
                                 .font(.headline)
-                            Text("Click Add Ring to create an inner ring and add applications or folders.")
+                            Text("Click Add Ring to create an inner ring and add applications, shortcuts, or folders.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -541,7 +564,7 @@ public struct RingsFoldersEditorView: View {
 
             // Items list inside ring
             if ring.items.isEmpty {
-                Text("Empty ring — add an app or folder, or drop an item here.")
+                Text("Empty ring — add an app, shortcut, or folder, or drop an item here.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -561,6 +584,13 @@ public struct RingsFoldersEditorView: View {
                     viewState.appPickerTargetRingID = ring.id
                 } label: {
                     Label("Add App…", systemImage: "app.badge.plus")
+                }
+                .controlSize(.small)
+
+                Button {
+                    viewState.shortcutSheetMode = .create(ringID: ring.id, pageID: selectedPage.id)
+                } label: {
+                    Label("Add Shortcut…", systemImage: "link")
                 }
                 .controlSize(.small)
 
@@ -605,17 +635,25 @@ public struct RingsFoldersEditorView: View {
 
     @ViewBuilder
     private func itemRow(item: OrbitalItem, ring: OrbitalRing, itemIndex: Int) -> some View {
-        let resolution: ApplicationResolution? = {
+        let appResolution: ApplicationResolution? = {
             if case .application(let ref) = item.kind {
                 return model.applicationService.resolve(ref)
             }
             return nil
         }()
-        let isMissing = (resolution?.isAvailable == false)
+        let shortcutResolution: ShortcutResolution? = {
+            if case .shortcut(let ref) = item.kind {
+                return model.shortcutService.resolve(ref)
+            }
+            return nil
+        }()
+        let isMissing = (appResolution?.isAvailable == false) || (shortcutResolution?.isAvailable == false)
         let rowIcon: NSImage = {
             switch item.kind {
             case .application(let ref):
-                return model.iconCache.icon(for: ref, resolution: resolution ?? model.applicationService.resolve(ref))
+                return model.iconCache.icon(for: ref, resolution: appResolution ?? model.applicationService.resolve(ref))
+            case .shortcut(let ref):
+                return model.iconCache.shortcutIcon(for: ref, resolution: shortcutResolution ?? model.shortcutService.resolve(ref))
             case .folder(let folderPage):
                 return model.iconCache.folderIcon(for: folderPage)
             }
@@ -661,6 +699,16 @@ public struct RingsFoldersEditorView: View {
                             .foregroundStyle(.orange)
                             .clipShape(Capsule())
                             .fixedSize()
+                    } else if case .shortcut(let ref) = item.kind {
+                        Text(ref.targetKind == .url ? "Link" : "File")
+                            .font(.caption2.weight(.medium))
+                            .lineLimit(1)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.teal.opacity(0.16))
+                            .foregroundStyle(.teal)
+                            .clipShape(Capsule())
+                            .fixedSize()
                     }
                 }
 
@@ -670,6 +718,13 @@ public struct RingsFoldersEditorView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                } else if case .shortcut(let ref) = item.kind {
+                    Text(ref.displayDestination)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(ref.target)
                 } else if case .folder(let folderPage) = item.kind {
                     Text("\(folderPage.rings.count) ring\(folderPage.rings.count == 1 ? "" : "s") · \(folderPage.directItemCount) item\(folderPage.directItemCount == 1 ? "" : "s")")
                         .font(.caption2)
@@ -682,13 +737,34 @@ public struct RingsFoldersEditorView: View {
 
             HStack(spacing: 4) {
                 if isMissing {
-                    Button("Repair…") {
-                        if let replacement = model.applicationService.chooseApplicationViaPanel() {
-                            model.repairApplicationItem(itemID: item.id, with: replacement)
+                    if case .application = item.kind {
+                        Button("Repair…") {
+                            if let replacement = model.applicationService.chooseApplicationViaPanel() {
+                                model.repairApplicationItem(itemID: item.id, with: replacement)
+                            }
                         }
+                        .controlSize(.small)
+                        .fixedSize()
+                    } else if case .shortcut(let ref) = item.kind, ref.targetKind == .filePath {
+                        Button("Repair…") {
+                            if let replacement = model.shortcutService.chooseFileOrFolderViaPanel() {
+                                model.repairShortcutFilePath(itemID: item.id, newPath: replacement.path)
+                            }
+                        }
+                        .controlSize(.small)
+                        .fixedSize()
                     }
-                    .controlSize(.small)
-                    .fixedSize()
+                }
+
+                if case .shortcut(let ref) = item.kind {
+                    Button {
+                        viewState.shortcutSheetMode = .edit(itemID: item.id, existing: ref)
+                    } label: {
+                        Image(systemName: "pencil")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Edit shortcut")
                 }
 
                 if case .folder(let folderPage) = item.kind {
@@ -752,6 +828,8 @@ public struct RingsFoldersEditorView: View {
         .onTapGesture(count: 2) {
             if case .folder(let folderPage) = item.kind {
                 model.selectedPageID = folderPage.id
+            } else if case .shortcut(let ref) = item.kind {
+                viewState.shortcutSheetMode = .edit(itemID: item.id, existing: ref)
             }
         }
         .onDrag({
@@ -1066,7 +1144,7 @@ public struct RingsFoldersEditorView: View {
 
             Divider()
 
-            FolderIconPickerGridView(
+            OrbitalSymbolPickerGridView(
                 selectedSymbol: viewState.newFolderSymbol,
                 searchQuery: $viewState.iconSearchQuery,
                 onSelect: { sym in
@@ -1159,32 +1237,14 @@ public struct RingsFoldersEditorView: View {
     }
 }
 
-/// Searchable, categorized grid picker displaying all built-in virtual folder icons.
-private struct FolderIconPickerGridView: View {
+/// Searchable, categorized grid picker displaying all built-in SF Symbol icons for folders and shortcuts.
+struct OrbitalSymbolPickerGridView: View {
     let selectedSymbol: String
     @Binding var searchQuery: String
     let onSelect: (String) -> Void
 
     private var filteredCategories: [FolderIconCategory] {
-        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return OrbitalSymbols.folderIconCategories }
-        return OrbitalSymbols.folderIconCategories.compactMap { category in
-            let matchesTitle = category.title.localizedCaseInsensitiveContains(q)
-            let presets = matchesTitle
-                ? category.presets
-                : category.presets.filter {
-                    $0.label.localizedCaseInsensitiveContains(q)
-                        || $0.keywords.localizedCaseInsensitiveContains(q)
-                        || $0.symbolName.localizedCaseInsensitiveContains(q)
-                }
-            guard !presets.isEmpty else { return nil }
-            return FolderIconCategory(
-                title: category.title,
-                topColor: category.topColor,
-                bottomColor: category.bottomColor,
-                presets: presets
-            )
-        }
+        OrbitalSymbols.filteredFolderIconCategories(matching: searchQuery)
     }
 
     var body: some View {
@@ -1211,7 +1271,7 @@ private struct FolderIconPickerGridView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     if filteredCategories.isEmpty {
-                        Text("No matching folder icons")
+                        Text("No matching icons")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .center)

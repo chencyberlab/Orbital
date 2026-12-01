@@ -271,7 +271,7 @@ public struct RingLivePreviewView: View {
                                         viewState.hoveredItemID = inside ? itemLayout.itemID : (viewState.hoveredItemID == itemLayout.itemID ? nil : viewState.hoveredItemID)
                                     }
                                 }
-                                .help(itemLayout.item.displayName)
+                                .help(previewHelpText(for: itemLayout.item))
                             }
                         }
 
@@ -343,7 +343,17 @@ public struct RingLivePreviewView: View {
             onNavigateIntoFolder(folderPage.id)
         case .application(let app):
             showTransientNotice("Preview only: “\(app.name)” is not launched from Settings.")
+        case .shortcut(let shortcut):
+            showTransientNotice("Preview only: “\(shortcut.name)” is not opened from Settings.")
         }
+    }
+
+    private func previewHelpText(for item: OrbitalItem) -> String {
+        if case .shortcut(let shortcut) = item.kind,
+           model.configuration.behavior.showShortcutDestinationsInTooltips {
+            return "\(shortcut.name) · \(shortcut.compactDestination())"
+        }
+        return item.displayName
     }
 
     private func showTransientNotice(_ message: String) {

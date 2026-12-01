@@ -160,6 +160,30 @@ func runServicesIntegrationTests() async {
             }
         }
 
+        runner.test("Finance & Markets icons exist, are searchable, and every symbol appears in exactly one category") {
+            let finance = OrbitalSymbols.folderIconCategories.first { $0.title == "Finance & Markets" }
+            let financeSymbols = Set(finance?.presets.map(\.symbolName) ?? [])
+            for symbol in ["chart.line.uptrend.xyaxis", "bitcoinsign.circle.fill", "building.columns.fill", "creditcard.fill"] {
+                assertTrue(financeSymbols.contains(symbol), "Finance & Markets should include \(symbol)")
+            }
+            assertEqual(OrbitalSymbols.label(forSymbol: "chart.line.uptrend.xyaxis"), "Stocks & Trading")
+
+            func symbols(matching query: String) -> Set<String> {
+                Set(OrbitalSymbols.filteredFolderIconCategories(matching: query).flatMap { $0.presets.map(\.symbolName) })
+            }
+            assertTrue(symbols(matching: "crypto").isSuperset(of: ["bitcoinsign.circle.fill", "wallet.bifold.fill"]))
+            assertTrue(symbols(matching: "Stock").contains("chart.line.uptrend.xyaxis"), "Search is case-insensitive")
+            assertTrue(symbols(matching: "ethereum").contains("bitcoinsign.circle.fill"))
+            assertTrue(symbols(matching: "finance").isSuperset(of: financeSymbols), "A matching category title keeps all its icons")
+            assertTrue(OrbitalSymbols.filteredFolderIconCategories(matching: "zzzz-no-match").isEmpty)
+            assertEqual(OrbitalSymbols.filteredFolderIconCategories(matching: "  ").count, OrbitalSymbols.folderIconCategories.count)
+
+            // A symbol listed twice would give folders using it an ambiguous colour and label.
+            let all = OrbitalSymbols.allFolderIconPresets.map(\.symbolName)
+            let duplicates = Dictionary(grouping: all, by: { $0 }).filter { $0.value.count > 1 }.keys.sorted()
+            assertEqual(duplicates, [], "Each symbol must appear once")
+        }
+
         runner.test("LauncherPanel & LauncherRadialView render cleanly, enforce circular hit-testing, and respect motion modes") {
             let dir = URL(fileURLWithPath: baseTmp, isDirectory: true).appendingPathComponent("panel-\(UUID().uuidString.prefix(6))", isDirectory: true)
             let store = ConfigurationStore(configDirectory: dir)

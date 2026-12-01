@@ -14,8 +14,11 @@ public enum ConfigurationValidationError: Error, LocalizedError, Equatable, Send
     case cycleDetected(pageID: UUID)
     case emptyPageName(pageID: UUID)
     case emptyRingName(ringID: UUID)
+    case emptyShortcutName(itemID: UUID)
     case invalidApplicationPath(itemID: UUID, path: String)
+    case invalidShortcutTarget(itemID: UUID, target: String)
     case invalidCustomIconFilename(pageID: UUID, filename: String)
+    case invalidShortcutCustomIconFilename(itemID: UUID, filename: String)
     case tooManyNodes(count: Int, maxCount: Int)
 
     public var errorDescription: String? {
@@ -46,10 +49,16 @@ public enum ConfigurationValidationError: Error, LocalizedError, Equatable, Send
             return "A page or folder name cannot be empty."
         case .emptyRingName:
             return "A ring name cannot be empty."
+        case .emptyShortcutName:
+            return "A shortcut name cannot be empty."
         case .invalidApplicationPath(_, let path):
             return "Invalid application path '\(path)'."
+        case .invalidShortcutTarget(_, let target):
+            return "Invalid shortcut target '\(target)'."
         case .invalidCustomIconFilename(_, let filename):
             return "Invalid custom icon filename '\(filename)'."
+        case .invalidShortcutCustomIconFilename(_, let filename):
+            return "Invalid shortcut icon filename '\(filename)'."
         case .tooManyNodes(let count, let maxCount):
             return "Configuration contains too many items (\(count), maximum \(maxCount))."
         }
@@ -57,10 +66,22 @@ public enum ConfigurationValidationError: Error, LocalizedError, Equatable, Send
 }
 
 public enum ConfigurationValidator {
-    public static let maxImportBytes = 2 * 1024 * 1024 // 2 MB
+    /// Largest `config.json` Orbital loads (saving refuses to write anything bigger). Room for the maximum item
+    /// count even when many shortcuts carry long URLs.
+    public static let maxImportBytes = 8 * 1024 * 1024 // 8 MB
     public static let maxFolderDepth = 12
     public static let maxTotalNodes = 2_000
+    public static let maxShortcutTargetLength = 2_048
     public static let radiusOverrideRange: ClosedRange<Double> = 30...1_200
+
+    /// Schemes rejected for URL shortcuts (script execution or local file URLs that should use `.filePath`).
+    public static let blockedURLSchemes: Set<String> = [
+        "javascript",
+        "vbscript",
+        "data",
+        "blob",
+        "file"
+    ]
 
     public static func validateRawDataSize(_ data: Data, maxBytes: Int = maxImportBytes) throws {
         if data.count > maxBytes {
@@ -126,6 +147,53 @@ public enum ConfigurationValidator {
         }
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
         return filename.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
+    /// Validates a stored URL shortcut target (must already include a valid non-blocked scheme).
+    public static func isValidShortcutURL(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.count <= maxShortcutTargetLength,
+              !trimmed.contains("\0"),
+              !trimmed.contains("\r"),
+              !trimmed.contains("\n"),
+              trimmed == raw else {
+            return false
+        }
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              !scheme.isEmpty,
+              !blockedURLSchemes.contains(scheme) else {
+            return false
+        }
+        // RFC 3986 scheme syntax: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
+        guard let firstScalar = scheme.unicodeScalars.first,
+              CharacterSet.letters.contains(firstScalar),
+              scheme.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || $0 == "+" || $0 == "-" || $0 == "." }) else {
+            return false
+        }
+        if scheme == "http" || scheme == "https" {
+            guard let host = url.host, !host.isEmpty else { return false }
+            return true
+        }
+        // Non-HTTP schemes must still have content after "<scheme>:" (e.g. "mailto:a@b.com", "obsidian://open").
+        guard let colonIdx = trimmed.firstIndex(of: ":") else { return false }
+        let remainder = trimmed[trimmed.index(after: colonIdx)...]
+        let meaningful = remainder.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return !meaningful.isEmpty
+    }
+
+    /// Validates a stored local file or directory shortcut path (must be an absolute POSIX path without NUL).
+    public static func isValidShortcutFilePath(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && trimmed.count <= maxShortcutTargetLength && trimmed.hasPrefix("/") && !trimmed.contains("\0")
+    }
+
+    public static func isValidShortcutTarget(_ target: String, kind: ShortcutTargetKind) -> Bool {
+        switch kind {
+        case .url: return isValidShortcutURL(target)
+        case .filePath: return isValidShortcutFilePath(target)
+        }
     }
 
     private static func checkRange(_ field: String, _ value: Double, _ range: ClosedRange<Double>) throws {
@@ -208,6 +276,16 @@ public enum ConfigurationValidator {
                     let trimmedPath = app.path.trimmingCharacters(in: .whitespacesAndNewlines)
                     if trimmedPath.isEmpty || !trimmedPath.hasPrefix("/") || trimmedPath.contains("\0") {
                         throw ConfigurationValidationError.invalidApplicationPath(itemID: item.id, path: app.path)
+                    }
+                case .shortcut(let shortcut):
+                    if shortcut.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        throw ConfigurationValidationError.emptyShortcutName(itemID: item.id)
+                    }
+                    if !isValidShortcutTarget(shortcut.target, kind: shortcut.targetKind) {
+                        throw ConfigurationValidationError.invalidShortcutTarget(itemID: item.id, target: shortcut.target)
+                    }
+                    if let customIcon = shortcut.customIconFilename, !isSafeIconFilename(customIcon) {
+                        throw ConfigurationValidationError.invalidShortcutCustomIconFilename(itemID: item.id, filename: customIcon)
                     }
                 case .folder(let childPage):
                     try validatePage(
@@ -375,6 +453,43 @@ public enum ConfigurationRepair {
                         notes.append("Removed “\(app.name)” because its application path ‘\(app.path)’ is not a valid absolute path.")
                         continue
                     }
+                case .shortcut(var shortcut):
+                    let trimmedTarget = shortcut.target.trimmingCharacters(in: .whitespacesAndNewlines)
+                    switch shortcut.targetKind {
+                    case .url:
+                        if !ConfigurationValidator.isValidShortcutURL(shortcut.target) {
+                            if let repairedURL = ShortcutService.normalizeURLString(trimmedTarget),
+                               ConfigurationValidator.isValidShortcutURL(repairedURL) {
+                                notes.append("Shortcut “\(shortcut.name.isEmpty ? repairedURL : shortcut.name)” had a malformed URL; repaired to ‘\(repairedURL)’.")
+                                shortcut.target = repairedURL
+                            } else {
+                                notes.append("Removed shortcut “\(shortcut.name.isEmpty ? shortcut.target : shortcut.name)” because its URL ‘\(shortcut.target)’ is not valid.")
+                                continue
+                            }
+                        }
+                    case .filePath:
+                        // Hand-edited files may use "~/Documents"; expand it rather than dropping the shortcut.
+                        let expandedTarget = ShortcutService.expandTildePath(trimmedTarget)
+                        if !ConfigurationValidator.isValidShortcutFilePath(expandedTarget) {
+                            notes.append("Removed shortcut “\(shortcut.name.isEmpty ? shortcut.target : shortcut.name)” because its path ‘\(shortcut.target)’ is not a valid absolute path.")
+                            continue
+                        }
+                        if expandedTarget != shortcut.target {
+                            if trimmedTarget.hasPrefix("~") {
+                                notes.append("Shortcut “\(shortcut.name.isEmpty ? expandedTarget : shortcut.name)” used ‘\(trimmedTarget)’; expanded to ‘\(expandedTarget)’.")
+                            }
+                            shortcut.target = expandedTarget
+                        }
+                    }
+                    if shortcut.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        shortcut.name = ShortcutService.suggestedName(forTarget: shortcut.target, kind: shortcut.targetKind) ?? "Untitled Shortcut"
+                        notes.append("A shortcut had an empty name; renamed to “\(shortcut.name)”.")
+                    }
+                    if let filename = shortcut.customIconFilename, !ConfigurationValidator.isSafeIconFilename(filename) {
+                        shortcut.customIconFilename = nil
+                        notes.append("Shortcut “\(shortcut.name)” referenced an unsafe icon file name; reverted to its default icon.")
+                    }
+                    item.kind = .shortcut(shortcut)
                 case .folder(var child):
                     repairPage(
                         &child,

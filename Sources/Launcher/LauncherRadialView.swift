@@ -20,6 +20,7 @@ public final class LauncherRadialView: NSView {
     private var unifiedMaskCache: (key: UnifiedMaskKey, image: NSImage)?
     private var currentAppearance: AppearanceConfiguration = .default
     private var showTooltips: Bool = true
+    private var showShortcutDestinationsInTooltips: Bool = true
     private var isAtRoot: Bool = true
     private var currentFolderTitle: String?
     /// "Root › Folder › Subfolder" style path shown in the title pill inside folders.
@@ -226,6 +227,8 @@ public final class LauncherRadialView: NSView {
         isAtRoot: Bool,
         iconCache: IconCache,
         applicationService: ApplicationService,
+        shortcutService: ShortcutService = ShortcutService(),
+        showShortcutDestinationsInTooltips: Bool = true,
         magneticSelection: Bool = true,
         breadcrumbTitle: String? = nil,
         widgets: WidgetConfiguration = .default,
@@ -235,6 +238,7 @@ public final class LauncherRadialView: NSView {
         self.currentLayout = layout
         self.currentWingLayout = wingLayout
         self.showTooltips = showTooltips
+        self.showShortcutDestinationsInTooltips = showShortcutDestinationsInTooltips
         self.isAtRoot = isAtRoot
         self.currentFolderTitle = isAtRoot ? nil : page.name
         self.breadcrumbTitle = breadcrumbTitle
@@ -250,7 +254,8 @@ public final class LauncherRadialView: NSView {
             page: page,
             appearance: appearance,
             iconCache: iconCache,
-            applicationService: applicationService
+            applicationService: applicationService,
+            shortcutService: shortcutService
         )
         activePageContainer.removeFromSuperview()
         activePageContainer = newContainer
@@ -528,6 +533,8 @@ public final class LauncherRadialView: NSView {
         motion: MotionStyle,
         iconCache: IconCache,
         applicationService: ApplicationService,
+        shortcutService: ShortcutService = ShortcutService(),
+        showShortcutDestinationsInTooltips: Bool = true,
         magneticSelection: Bool = true,
         breadcrumbTitle: String? = nil,
         widgets: WidgetConfiguration = .default,
@@ -539,6 +546,7 @@ public final class LauncherRadialView: NSView {
         self.currentLayout = layout
         self.currentWingLayout = wingLayout
         self.showTooltips = showTooltips
+        self.showShortcutDestinationsInTooltips = showShortcutDestinationsInTooltips
         self.isAtRoot = isAtRoot
         self.currentFolderTitle = isAtRoot ? nil : page.name
         self.breadcrumbTitle = breadcrumbTitle
@@ -566,7 +574,8 @@ public final class LauncherRadialView: NSView {
             page: page,
             appearance: appearance,
             iconCache: iconCache,
-            applicationService: applicationService
+            applicationService: applicationService,
+            shortcutService: shortcutService
         )
         activePageContainer = incoming
         rootContainer.addSubview(incoming, positioned: .above, relativeTo: outgoing)
@@ -935,7 +944,8 @@ public final class LauncherRadialView: NSView {
         page: OrbitalPage,
         appearance: AppearanceConfiguration,
         iconCache: IconCache,
-        applicationService: ApplicationService
+        applicationService: ApplicationService,
+        shortcutService: ShortcutService
     ) -> FlippedView {
         let container = FlippedView(frame: CGRect(origin: discOrigin(for: layout), size: layout.panelSize))
         container.wantsLayer = true
@@ -959,6 +969,11 @@ public final class LauncherRadialView: NSView {
                     isRunning = appearance.showRunningIndicators
                         && !isMissing
                         && runningSnapshot.isRunning(ref, resolvedURL: resolution.resolvedURL)
+                case .shortcut(let ref):
+                    let resolution = shortcutService.resolve(ref)
+                    iconImage = iconCache.shortcutIcon(for: ref, resolution: resolution)
+                    isMissing = !resolution.isAvailable
+                    isRunning = false
                 case .folder(let folderPage):
                     iconImage = iconCache.folderIcon(for: folderPage)
                     isMissing = false
@@ -1221,11 +1236,11 @@ public final class LauncherRadialView: NSView {
             updateTitlePill()
             return
         }
-        let names = views.map(\.itemLayout.item.displayName)
-        for (view, name) in zip(views, names) {
-            view.setDimmed(LauncherSearch.matchScore(query: query, name: name) == nil)
+        let items = views.map(\.itemLayout.item)
+        for (view, item) in zip(views, items) {
+            view.setDimmed(LauncherSearch.matchScore(query: query, item: item) == nil)
         }
-        if let best = LauncherSearch.bestMatchIndex(query: query, names: names) {
+        if let best = LauncherSearch.bestMatchIndex(query: query, items: items) {
             setTarget(views[best], source: .keyboard)
         } else {
             setTarget(nil, source: .keyboard)
@@ -1331,6 +1346,7 @@ public final class LauncherRadialView: NSView {
     var targetIsKeyboardFocusedForTesting: Bool { targetItemView != nil && targetSource == .keyboard }
     var dimmedItemIDsForTesting: Set<UUID> { Set(itemViews.filter(\.isDimmed).map(\.itemLayout.itemID)) }
     var titlePillTextForTesting: String? { titlePill.isHidden ? nil : titlePill.text }
+    var tooltipTextForTesting: String? { tooltipView.isHidden ? nil : tooltipView.text }
     var activePageContainerForTesting: NSView { activePageContainer }
     var outgoingPageContainersForTesting: [NSView] { outgoingPageContainers }
     var isWidgetWingVisibleForTesting: Bool { !widgetWingView.isHidden }
@@ -1345,6 +1361,8 @@ public final class LauncherRadialView: NSView {
         } else if case .folder(let page) = itemLayout.item.kind {
             let count = page.directItemCount
             suffix = count == 1 ? " · 1 item" : " · \(count) items"
+        } else if case .shortcut(let shortcut) = itemLayout.item.kind, showShortcutDestinationsInTooltips {
+            suffix = " · \(shortcut.compactDestination())"
         } else {
             suffix = ""
         }
@@ -1649,7 +1667,14 @@ private final class LauncherItemView: NSView {
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
         setAccessibilityLabel(accessibilityDescriptionString())
-        setAccessibilityHelp(itemLayout.item.isFolder ? "Opens virtual folder" : "Launches application")
+        switch itemLayout.item.kind {
+        case .folder:
+            setAccessibilityHelp("Opens virtual folder")
+        case .application:
+            setAccessibilityHelp("Launches application")
+        case .shortcut(let shortcut):
+            setAccessibilityHelp(shortcut.targetKind == .url ? "Opens shortcut link" : "Opens file or folder shortcut")
+        }
     }
 
     @available(*, unavailable)
@@ -1810,6 +1835,11 @@ private final class LauncherItemView: NSView {
         case .application(let app):
             if isMissing { return "\(app.name), missing application" }
             return isRunning ? "\(app.name), running" : app.name
+        case .shortcut(let shortcut):
+            if isMissing { return "\(shortcut.name), missing shortcut" }
+            return shortcut.targetKind == .url
+                ? "\(shortcut.name), link shortcut, \(shortcut.compactDestination())"
+                : "\(shortcut.name), file shortcut"
         case .folder(let page):
             let count = page.directItemCount
             let suffix = count == 1 ? "1 item" : "\(count) items"

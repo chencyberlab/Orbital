@@ -20,6 +20,9 @@ enum OrbitalTestEntry {
             await runPolishFeatureTests()
             await runWidgetFeatureTests()
             await runWidgetHardeningTests()
+            await runShortcutFeatureTests()
+            await runShortcutHardeningTests()
+            await runVersioningBackupNetworkTests()
             TestRunner.shared.finishAndExit()
         }
 

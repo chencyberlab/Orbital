@@ -37,6 +37,32 @@ public enum LauncherSearch {
         return best?.index
     }
 
+    /// Scores an item against `query`. Display-name matches always outrank shortcut destination/domain matches.
+    public static func matchScore(query: String, item: OrbitalItem) -> Int? {
+        if let nameScore = matchScore(query: query, name: item.displayName) {
+            return nameScore
+        }
+        if case .shortcut(let shortcut) = item.kind,
+           let destScore = matchScore(query: query, name: shortcut.searchDestination) {
+            return 4 + destScore
+        }
+        return nil
+    }
+
+    /// Index of the best matching item, checking display names first and shortcut destinations second.
+    public static func bestMatchIndex(query: String, items: [OrbitalItem]) -> Int? {
+        var best: (index: Int, score: Int, length: Int)?
+        for (index, item) in items.enumerated() {
+            guard let score = matchScore(query: query, item: item) else { continue }
+            let length = item.displayName.count
+            if let current = best, (current.score, current.length) <= (score, length) {
+                continue
+            }
+            best = (index, score, length)
+        }
+        return best?.index
+    }
+
     static func normalize(_ text: String) -> String {
         text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
             .trimmingCharacters(in: .whitespaces)

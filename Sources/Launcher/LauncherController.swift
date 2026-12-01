@@ -17,6 +17,7 @@ public final class LauncherController {
     private let layoutEngine: RingLayoutEngine
     private let iconCache: IconCache
     private let applicationService: ApplicationService
+    private let shortcutService: ShortcutService
     private let windowController: LauncherWindowController
     private let telemetryService: SystemWidgetTelemetryService
 
@@ -30,6 +31,7 @@ public final class LauncherController {
         layoutEngine: RingLayoutEngine,
         iconCache: IconCache,
         applicationService: ApplicationService,
+        shortcutService: ShortcutService = ShortcutService(),
         windowController: LauncherWindowController? = nil,
         telemetryService: SystemWidgetTelemetryService? = nil
     ) {
@@ -37,6 +39,7 @@ public final class LauncherController {
         self.layoutEngine = layoutEngine
         self.iconCache = iconCache
         self.applicationService = applicationService
+        self.shortcutService = shortcutService
         self.windowController = windowController ?? LauncherWindowController()
         self.telemetryService = telemetryService ?? SystemWidgetTelemetryService()
         self.navigator = FolderNavigator(rootID: configuration.root.id)
@@ -104,6 +107,8 @@ public final class LauncherController {
                 isAtRoot: navigator.isAtRoot,
                 iconCache: iconCache,
                 applicationService: applicationService,
+                shortcutService: shortcutService,
+                showShortcutDestinationsInTooltips: configuration.behavior.showShortcutDestinationsInTooltips,
                 magneticSelection: configuration.behavior.magneticSelection,
                 breadcrumbTitle: breadcrumbTitle(),
                 widgets: configuration.widgets,
@@ -165,6 +170,8 @@ public final class LauncherController {
         switch item.kind {
         case .application(let reference):
             launchApplication(reference)
+        case .shortcut(let reference):
+            launchShortcut(reference)
         case .folder(let folderPage):
             openFolder(folderPage)
         }
@@ -222,6 +229,8 @@ public final class LauncherController {
             motion: motion,
             iconCache: iconCache,
             applicationService: applicationService,
+            shortcutService: shortcutService,
+            showShortcutDestinationsInTooltips: configuration.behavior.showShortcutDestinationsInTooltips,
             magneticSelection: configuration.behavior.magneticSelection,
             breadcrumbTitle: breadcrumbTitle(),
             widgets: configuration.widgets,
@@ -281,6 +290,59 @@ public final class LauncherController {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Could Not Open Application"
+        alert.informativeText = error.localizedDescription
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+    }
+
+    private func launchShortcut(_ reference: ShortcutReference) {
+        let resolution = shortcutService.resolve(reference)
+        guard resolution.isAvailable else {
+            let pageContainingItem = navigator.currentPageID
+            telemetryService.stopMonitoring()
+            stateMachine.forceHide()
+            windowController.finishHidingPanel(reason: .systemEvent)
+            if configuration.behavior.resetToRootOnDismiss {
+                navigator.resetToRoot(rootID: configuration.root.id)
+            }
+            presentMissingShortcutAlert(reference: reference, resolution: resolution, pageID: pageContainingItem)
+            return
+        }
+
+        windowController.clearSavedPreviousAppForLaunch()
+        shortcutService.launch(reference) { [weak self] result in
+            if case .failure(let error) = result {
+                self?.presentShortcutLaunchErrorAlert(error: error)
+            }
+        }
+        dismiss(reason: .launchedApplication)
+    }
+
+    private func presentMissingShortcutAlert(reference: ShortcutReference, resolution: ShortcutResolution, pageID: UUID) {
+        let reason: String
+        if case .missing(let msg) = resolution {
+            reason = msg
+        } else {
+            reason = "The shortcut target could not be found."
+        }
+
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "“\(reference.name)” Could Not Be Found"
+        alert.informativeText = "\(reason)\n\nIts entry in Orbital has been preserved so you can edit or remove it in Rings & Folders settings."
+        alert.addButton(withTitle: "Open Settings…")
+        alert.addButton(withTitle: "OK")
+        if alert.runModal() == .alertFirstButtonReturn {
+            onRequestOpenSettings?(pageID)
+        }
+    }
+
+    private func presentShortcutLaunchErrorAlert(error: ShortcutLaunchError) {
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Could Not Open Shortcut"
         alert.informativeText = error.localizedDescription
         alert.addButton(withTitle: "OK")
         alert.runModal()
@@ -482,6 +544,8 @@ public final class LauncherController {
             isAtRoot: navigator.isAtRoot,
             iconCache: iconCache,
             applicationService: applicationService,
+            shortcutService: shortcutService,
+            showShortcutDestinationsInTooltips: configuration.behavior.showShortcutDestinationsInTooltips,
             magneticSelection: configuration.behavior.magneticSelection,
             breadcrumbTitle: breadcrumbTitle(),
             widgets: configuration.widgets,
@@ -514,6 +578,53 @@ public final class LauncherController {
                 self?.dismiss(reason: .systemEvent)
                 self?.onRequestOpenSettings?(folderPage.id)
             })
+
+        case .shortcut(let reference):
+            switch reference.targetKind {
+            case .url:
+                menu.addItem(ActionMenuItem(title: "Open Link", symbolName: "arrow.up.forward.app") { [weak self] in
+                    self?.handleItemActivated(item)
+                })
+                menu.addItem(ActionMenuItem(title: "Copy URL", symbolName: "doc.on.doc") { [weak self] in
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    pb.setString(reference.target, forType: .string)
+                    self?.dismiss(reason: .escape)
+                })
+                menu.addItem(.separator())
+                menu.addItem(ActionMenuItem(title: "Edit in Settings…", symbolName: "slider.horizontal.3") { [weak self] in
+                    self?.dismiss(reason: .systemEvent)
+                    self?.onRequestOpenSettings?(pageID)
+                })
+
+            case .filePath:
+                let resolution = shortcutService.resolve(reference)
+                guard let url = resolution.resolvedURL else {
+                    menu.addItem(ActionMenuItem(title: "Repair “\(reference.name)” in Settings…", symbolName: "wrench.and.screwdriver") { [weak self] in
+                        self?.dismiss(reason: .systemEvent)
+                        self?.onRequestOpenSettings?(pageID)
+                    })
+                    return menu
+                }
+                menu.addItem(ActionMenuItem(title: "Open", symbolName: "arrow.up.forward.app") { [weak self] in
+                    self?.handleItemActivated(item)
+                })
+                menu.addItem(ActionMenuItem(title: "Show in Finder", symbolName: "folder") { [weak self] in
+                    self?.dismiss(reason: .launchedApplication)
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                })
+                menu.addItem(ActionMenuItem(title: "Copy Path", symbolName: "doc.on.doc") { [weak self] in
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    pb.setString(url.path, forType: .string)
+                    self?.dismiss(reason: .escape)
+                })
+                menu.addItem(.separator())
+                menu.addItem(ActionMenuItem(title: "Edit in Settings…", symbolName: "slider.horizontal.3") { [weak self] in
+                    self?.dismiss(reason: .systemEvent)
+                    self?.onRequestOpenSettings?(pageID)
+                })
+            }
 
         case .application(let reference):
             let resolution = applicationService.resolve(reference)

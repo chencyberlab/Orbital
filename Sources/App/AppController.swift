@@ -8,6 +8,7 @@ import Foundation
 public final class AppController: NSObject, NSApplicationDelegate {
     private var configStore: ConfigurationStore!
     private var applicationService: ApplicationService!
+    private var shortcutService: ShortcutService!
     private var iconCache: IconCache!
     private var layoutEngine: RingLayoutEngine!
     private var hotkeyManager: HotkeyManager!
@@ -39,9 +40,15 @@ public final class AppController: NSObject, NSApplicationDelegate {
 
         configStore = ConfigurationStore(configDirectory: configDirectory)
         let loadReport = configStore.load()
+        // Clear icon files orphaned by a quit/crash while an editor held an unsaved icon (e.g. a fetched site
+        // icon). Skipped when the configuration is a recovery fallback, whose icons the user may still restore.
+        if !loadReport.recoveredFromCorruption && !loadReport.savedByNewerVersion {
+            configStore.removeOrphanedCustomIcons(referencedBy: loadReport.configuration)
+        }
 
         applicationService = ApplicationService()
-        iconCache = IconCache(applicationService: applicationService, configStore: configStore)
+        shortcutService = ShortcutService()
+        iconCache = IconCache(applicationService: applicationService, configStore: configStore, shortcutService: shortcutService)
         layoutEngine = RingLayoutEngine()
         hotkeyManager = HotkeyManager()
         loginItemService = LoginItemService()
@@ -52,6 +59,7 @@ public final class AppController: NSObject, NSApplicationDelegate {
             hotkeyManager: hotkeyManager,
             loginItemService: loginItemService,
             applicationService: applicationService,
+            shortcutService: shortcutService,
             iconCache: iconCache,
             layoutEngine: layoutEngine
         )
@@ -60,7 +68,8 @@ public final class AppController: NSObject, NSApplicationDelegate {
             configuration: appModel.configuration,
             layoutEngine: layoutEngine,
             iconCache: iconCache,
-            applicationService: applicationService
+            applicationService: applicationService,
+            shortcutService: shortcutService
         )
 
         settingsWindowController = SettingsWindowController(model: appModel)
@@ -115,6 +124,12 @@ public final class AppController: NSObject, NSApplicationDelegate {
             // Make sure edits still being coalesced (e.g. a slider just released) are visible in the launcher.
             self?.appModel.flushPendingChanges()
             self?.launcherController.toggle()
+        }
+
+        // A network file shortcut finished its background check: let Settings rows show missing/available.
+        // (The launcher picks the new status up the next time it opens.)
+        shortcutService.onSlowPathStatusChanged = { [weak self] in
+            self?.appModel?.objectWillChange.send()
         }
 
         appModel.onConfigurationCommitted = { [weak self] updatedConfig in
@@ -192,8 +207,9 @@ public final class AppController: NSObject, NSApplicationDelegate {
         let alert = NSAlert()
         alert.alertStyle = .warning
         if report.savedByNewerVersion {
+            let writer = report.newerVersionName.map { "Orbital \($0)" } ?? "a newer version of Orbital"
             alert.messageText = "Configuration Is From a Newer Version of Orbital"
-            alert.informativeText = "Your configuration was saved by a newer version of Orbital and can't be opened by this one. It was set aside unchanged, and starter defaults have been loaded. Update Orbital to use it again.\(backupInfo)"
+            alert.informativeText = "Your configuration was saved by \(writer) and can't be opened by this one (Orbital \(OrbitalVersion.current)). It has been left untouched and won't be overwritten: Orbital is using starter defaults for now. Update Orbital to get your setup back."
         } else {
             alert.messageText = "Orbital Configuration Was Recovered"
             alert.informativeText = "Your previous configuration file could not be read and was backed up safely. Starter defaults have been loaded.\(backupInfo)"

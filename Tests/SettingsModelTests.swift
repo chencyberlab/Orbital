@@ -292,18 +292,21 @@ func runSettingsModelTests() async {
             assertEqual(second.configuration, repaired)
         }
 
-        runner.test("a configuration from a newer Orbital version is set aside and flagged rather than repaired") {
+        runner.test("a configuration from a newer Orbital version is left untouched and flagged rather than repaired") {
             let store = ConfigurationStore(configDirectory: makeTempDir("newer"))
             var future = ConfigurationStore.makeStarterConfiguration()
             future.schemaVersion = OrbitalConfiguration.currentSchemaVersion + 1
             try store.ensureDirectoriesExist()
-            try JSONEncoder().encode(future).write(to: store.configFileURL)
+            let original = try JSONEncoder().encode(future)
+            try original.write(to: store.configFileURL)
 
             let report = store.load()
             assertTrue(report.recoveredFromCorruption)
             assertTrue(report.savedByNewerVersion)
             assertTrue(report.repairNotes.isEmpty)
-            assertTrue(report.corruptedBackupPath.map { FileManager.default.fileExists(atPath: $0) } == true)
+            assertEqual(report.corruptedBackupPath, nil, "Nothing is moved aside")
+            assertEqual(try Data(contentsOf: store.configFileURL), original, "The newer file stays byte-for-byte")
+            assertTrue(store.isProtectingNewerConfiguration)
         }
     }
 }

@@ -56,6 +56,7 @@ public final class OrbitalAppModel: ObservableObject {
     public let hotkeyManager: HotkeyManager
     public let loginItemService: LoginItemService
     public let applicationService: ApplicationService
+    public let shortcutService: ShortcutService
     public let iconCache: IconCache
     public let layoutEngine: RingLayoutEngine
 
@@ -82,6 +83,7 @@ public final class OrbitalAppModel: ObservableObject {
     public private(set) lazy var pickerIconCache = IconCache(
         applicationService: applicationService,
         configStore: configStore,
+        shortcutService: shortcutService,
         maxItemCount: 400,
         maxCostBytes: 8 * 1024 * 1024,
         renderPointSize: 32
@@ -93,6 +95,7 @@ public final class OrbitalAppModel: ObservableObject {
         hotkeyManager: HotkeyManager,
         loginItemService: LoginItemService,
         applicationService: ApplicationService,
+        shortcutService: ShortcutService = ShortcutService(),
         iconCache: IconCache,
         layoutEngine: RingLayoutEngine
     ) {
@@ -104,6 +107,7 @@ public final class OrbitalAppModel: ObservableObject {
         self.hotkeyManager = hotkeyManager
         self.loginItemService = loginItemService
         self.applicationService = applicationService
+        self.shortcutService = shortcutService
         self.iconCache = iconCache
         self.layoutEngine = layoutEngine
         self.hotkeyStatus = hotkeyManager.status
@@ -573,6 +577,126 @@ public final class OrbitalAppModel: ObservableObject {
         }
     }
 
+    // MARK: - Shortcut Editing
+
+    @discardableResult
+    public func addShortcut(
+        _ reference: ShortcutReference,
+        toRing ringID: UUID,
+        onPage pageID: UUID
+    ) -> UUID? {
+        guard let normalized = normalizedShortcutReference(reference) else { return nil }
+        let item = OrbitalItem.shortcut(normalized)
+        var didInsert = false
+        let ok = mutateConfiguration(actionName: "Add Shortcut") { cfg in
+            _ = FolderNavigator.updatePage(id: pageID, in: &cfg.root) { page in
+                if let idx = page.rings.firstIndex(where: { $0.id == ringID }) {
+                    page.rings[idx].items.append(item)
+                    didInsert = true
+                }
+            }
+        }
+        guard ok else { return nil }
+        guard didInsert else {
+            // Without this the caller would be told the shortcut was added when nothing changed.
+            lastErrorMessage = "The ring for this shortcut no longer exists."
+            return nil
+        }
+        return item.id
+    }
+
+    @discardableResult
+    public func updateShortcut(itemID: UUID, with reference: ShortcutReference) -> Bool {
+        guard let normalized = normalizedShortcutReference(reference) else { return false }
+        var didFind = false
+        let ok = mutateConfiguration(actionName: "Edit Shortcut") { cfg in
+            didFind = Self.updateShortcutReference(itemID: itemID, in: &cfg.root) { current in
+                current = normalized
+            }
+        }
+        guard ok else { return false }
+        guard didFind else {
+            lastErrorMessage = "This shortcut no longer exists."
+            return false
+        }
+        return true
+    }
+
+    public func repairShortcutFilePath(itemID: UUID, newPath: String) {
+        let expanded = ShortcutService.expandTildePath(newPath)
+        guard ConfigurationValidator.isValidShortcutFilePath(expanded) else {
+            lastErrorMessage = "Enter a valid absolute file path."
+            return
+        }
+        mutateConfiguration(actionName: "Repair Shortcut") { cfg in
+            _ = Self.updateShortcutReference(itemID: itemID, in: &cfg.root) { ref in
+                ref.targetKind = .filePath
+                ref.target = expanded
+            }
+        }
+    }
+
+    /// Imports an image file into `<configDir>/icons/` for a shortcut (cleaned up if the sheet is cancelled).
+    public func importCustomShortcutIcon(from url: URL) throws -> String {
+        try configStore.importCustomIcon(from: url, prefix: "shortcut")
+    }
+
+    /// Manually fetches a website's favicon and stores it locally as a normalized 256×256 PNG.
+    /// Invoked strictly on explicit user action in Settings.
+    public func fetchAndImportSiteIcon(for rawURL: String) async throws -> String {
+        guard let normalized = ShortcutService.normalizeURLString(rawURL),
+              let url = URL(string: normalized) else {
+            throw FaviconFetchError.unsupportedURL
+        }
+        let iconData = try await FaviconFetcher.fetchBestIconData(for: url)
+        return try configStore.importCustomIconData(iconData, prefix: "shortcut")
+    }
+
+    /// Deletes temporary icon files created inside an uncommitted Shortcut Editor sheet without touching any
+    /// icon currently referenced by the configuration or persisted baseline.
+    public func discardUnreferencedTemporaryIcons(_ filenames: Set<String>) {
+        guard !filenames.isEmpty else { return }
+        let protected = configuration.root.referencedCustomIconFilenames
+            .union(persistedConfiguration.root.referencedCustomIconFilenames)
+            .union(pendingIconDeletions)
+        let deletable = filenames.subtracting(protected)
+        if !deletable.isEmpty {
+            configStore.removeCustomIcons(named: deletable)
+        }
+    }
+
+    private func normalizedShortcutReference(_ reference: ShortcutReference) -> ShortcutReference? {
+        let trimmedName = reference.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            lastErrorMessage = "Shortcut name cannot be empty."
+            return nil
+        }
+
+        let normalizedTarget: String
+        switch reference.targetKind {
+        case .url:
+            guard let cleanURL = ShortcutService.normalizeURLString(reference.target) else {
+                lastErrorMessage = ShortcutService.validationMessage(forTarget: reference.target, kind: .url)
+                    ?? "Enter a valid URL."
+                return nil
+            }
+            normalizedTarget = cleanURL
+        case .filePath:
+            let expanded = ShortcutService.expandTildePath(reference.target)
+            guard ConfigurationValidator.isValidShortcutFilePath(expanded) else {
+                lastErrorMessage = ShortcutService.validationMessage(forTarget: reference.target, kind: .filePath)
+                    ?? "Enter a valid absolute file path."
+                return nil
+            }
+            normalizedTarget = expanded
+        }
+
+        var updated = reference
+        updated.name = trimmedName
+        updated.target = normalizedTarget
+        return updated
+    }
+
     public func reorderItem(itemID: UUID, inRing ringID: UUID, onPage pageID: UUID, by offset: Int) {
         mutateConfiguration(actionName: "Reorder Item") { cfg in
             FolderNavigator.updatePage(id: pageID, in: &cfg.root) { page in
@@ -632,8 +756,17 @@ public final class OrbitalAppModel: ObservableObject {
         statusMessage = nil
         flushPendingChanges()
         do {
-            try configStore.exportConfiguration(configuration, to: url)
-            statusMessage = "Exported configuration to \(url.lastPathComponent)."
+            let summary = try configStore.exportConfiguration(configuration, to: url)
+            var message = "Exported configuration to \(url.lastPathComponent)"
+            if summary.includedIconCount > 0 {
+                let size = ByteCountFormatter.string(fromByteCount: Int64(summary.byteCount), countStyle: .file)
+                message += " with \(summary.includedIconCount) custom icon\(summary.includedIconCount == 1 ? "" : "s") (\(size))"
+            }
+            statusMessage = message + "."
+            if !summary.missingIconFilenames.isEmpty {
+                let count = summary.missingIconFilenames.count
+                lastErrorMessage = "\(count) custom icon file\(count == 1 ? " was" : "s were") missing and \(count == 1 ? "is" : "are") not in the backup; those items will use their default icon when restored."
+            }
         } catch {
             lastErrorMessage = "Export failed: \(error.localizedDescription)"
         }
@@ -645,6 +778,8 @@ public final class OrbitalAppModel: ObservableObject {
         statusMessage = nil
         do {
             let result = try configStore.importConfigurationWithReport(from: url)
+            // Importing is an explicit choice to replace a configuration kept for a newer Orbital (a copy is kept).
+            try configStore.releaseNewerConfigurationProtection()
             let hotkeyProblem = try replaceConfiguration(with: result.configuration, actionName: "Import Configuration")
             var message = "Imported configuration from \(url.lastPathComponent)."
             if !result.repairNotes.isEmpty {
@@ -666,6 +801,8 @@ public final class OrbitalAppModel: ObservableObject {
         lastErrorMessage = nil
         statusMessage = nil
         do {
+            // Resetting is an explicit choice to replace a configuration kept for a newer Orbital (a copy is kept).
+            try configStore.releaseNewerConfigurationProtection()
             let hotkeyProblem = try replaceConfiguration(with: ConfigurationStore.makeStarterConfiguration(), actionName: "Reset Configuration")
             statusMessage = "Configuration reset to starter defaults."
             if let hotkeyProblem {
@@ -727,5 +864,26 @@ public final class OrbitalAppModel: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Applies `transform` to the shortcut with `itemID` anywhere in the tree; returns whether it was found.
+    @discardableResult
+    private static func updateShortcutReference(itemID: UUID, in page: inout OrbitalPage, transform: (inout ShortcutReference) -> Void) -> Bool {
+        for rIdx in page.rings.indices {
+            for iIdx in page.rings[rIdx].items.indices {
+                if page.rings[rIdx].items[iIdx].id == itemID,
+                   case .shortcut(var existing) = page.rings[rIdx].items[iIdx].kind {
+                    transform(&existing)
+                    page.rings[rIdx].items[iIdx].kind = .shortcut(existing)
+                    return true
+                }
+                if case .folder(var child) = page.rings[rIdx].items[iIdx].kind,
+                   updateShortcutReference(itemID: itemID, in: &child, transform: transform) {
+                    page.rings[rIdx].items[iIdx].kind = .folder(child)
+                    return true
+                }
+            }
+        }
+        return false
     }
 }

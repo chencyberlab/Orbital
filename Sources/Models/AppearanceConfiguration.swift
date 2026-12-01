@@ -108,6 +108,8 @@ public struct BehaviorConfiguration: Codable, Equatable, Hashable, Sendable {
     public var openingPosition: OpeningPosition
     public var resetToRootOnDismiss: Bool
     public var showTooltips: Bool
+    /// When on, shortcut tooltips also display the destination domain or short path (e.g. "Facebook · facebook.com").
+    public var showShortcutDestinationsInTooltips: Bool
     /// When on, any point on the disc selects the nearest icon (no dead zones between icons).
     public var magneticSelection: Bool
 
@@ -115,6 +117,7 @@ public struct BehaviorConfiguration: Codable, Equatable, Hashable, Sendable {
         openingPosition: .cursor,
         resetToRootOnDismiss: true,
         showTooltips: true,
+        showShortcutDestinationsInTooltips: true,
         magneticSelection: true
     )
 
@@ -122,11 +125,13 @@ public struct BehaviorConfiguration: Codable, Equatable, Hashable, Sendable {
         openingPosition: OpeningPosition = .cursor,
         resetToRootOnDismiss: Bool = true,
         showTooltips: Bool = true,
+        showShortcutDestinationsInTooltips: Bool = true,
         magneticSelection: Bool = true
     ) {
         self.openingPosition = openingPosition
         self.resetToRootOnDismiss = resetToRootOnDismiss
         self.showTooltips = showTooltips
+        self.showShortcutDestinationsInTooltips = showShortcutDestinationsInTooltips
         self.magneticSelection = magneticSelection
     }
 
@@ -134,6 +139,7 @@ public struct BehaviorConfiguration: Codable, Equatable, Hashable, Sendable {
         case openingPosition
         case resetToRootOnDismiss
         case showTooltips
+        case showShortcutDestinationsInTooltips
         case magneticSelection
     }
 
@@ -145,6 +151,7 @@ public struct BehaviorConfiguration: Codable, Equatable, Hashable, Sendable {
         self.openingPosition = (try? c.decodeIfPresent(OpeningPosition.self, forKey: .openingPosition)) ?? d.openingPosition
         self.resetToRootOnDismiss = (try? c.decodeIfPresent(Bool.self, forKey: .resetToRootOnDismiss)) ?? d.resetToRootOnDismiss
         self.showTooltips = (try? c.decodeIfPresent(Bool.self, forKey: .showTooltips)) ?? d.showTooltips
+        self.showShortcutDestinationsInTooltips = (try? c.decodeIfPresent(Bool.self, forKey: .showShortcutDestinationsInTooltips)) ?? d.showShortcutDestinationsInTooltips
         self.magneticSelection = (try? c.decodeIfPresent(Bool.self, forKey: .magneticSelection)) ?? d.magneticSelection
     }
 }
